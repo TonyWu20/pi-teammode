@@ -1,0 +1,1437 @@
+/**
+ * Team Manager — spawns and orchestrates agent Pi sessions (pi-teams inspired).
+ *
+ * Architecture:
+ *   - Agents are independent Pi processes in tmux panes (env-var identified)
+ *   - Communication via inbox files (JSON per agent) — agents poll when idle
+ *   - Whiteboard is the shared discourse medium (files agents read/write)
+ *   - File watcher detects whiteboard changes → writes inbox notifications
+ *   - Consensus parsed from whiteboard content by the conductor extension
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createServer, type Socket } from "node:net";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentConfig, AgentRole, TeamSession, TeamState } from "./types.ts";
+import { buildSystemPrompt } from "./agent-prompt.ts";
+import * as P from "./paths.ts";
+import {
+  initWhiteboard,
+  updateWhiteboardStatus,
+  writeFileAtomic,
+  writeFileSerialized,
+  WHITEBOARD_TEMPLATE,
+} from "./whiteboard.ts";
+import { startDashboard, notifyDashboard, stopDashboard } from "./dashboard.ts";
+
+// ── Role defaults (inlined to avoid cross-module import issues) ──
+
+const ROLE_DEFAULTS: Record<
+  AgentRole,
+  { modelHint: string; thinkingLevel: string; description: string }
+> = {
+  thinker: {
+    modelHint: "deepseek/deepseek-v4-pro",
+    thinkingLevel: "high",
+    description: "Deep analyst: researches, analyzes, and proposes solutions",
+  },
+  critic: {
+    modelHint: "deepseek/deepseek-v4-pro",
+    thinkingLevel: "high",
+    description: "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
+  },
+  executor: {
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "medium",
+    description: "Executor: validates ideas by running code, tests, and gathering data",
+  },
+};
+
+// ── Agent state tracking maps ──────────────────────────────
+
+var sessions = new Map<string, TeamSession>();
+var conductorApi: any = null; // stored reference for watcher notifications
+var conductorCtx: any = null; // stored reference for status updates
+
+export function setConductorApi(api: any): void { conductorApi = api; }
+export function setConductorCtx(ctx: any): void { conductorCtx = ctx; }
+
+export function getSession(id: string): TeamSession | undefined {
+  return sessions.get(id);
+}
+export function listSessions(): TeamSession[] {
+  return [...sessions.values()];
+}
+
+// ── Session creation ───────────────────────────────────────
+
+const AGENT_NAMES = [
+  "Alpha", "Beta", "Gamma", "Delta", "Epsilon",
+  "Zeta", "Eta", "Theta", "Iota", "Kappa",
+];
+
+function classifyAgents(count: number): AgentConfig[] {
+  const agents: AgentConfig[] = [];
+  const roleCycle: AgentRole[] = ["thinker", "critic", "executor"];
+  const names = AGENT_NAMES.slice(0, count);
+  for (let i = 0; i < count; i++) {
+    const role = roleCycle[i % roleCycle.length];
+    const rd = ROLE_DEFAULTS[role];
+    agents.push({
+      name: names[i],
+      role,
+      model: rd.modelHint,
+      thinkingLevel: rd.thinkingLevel,
+    });
+  }
+  return agents;
+}
+
+export async function createTeam(
+  ctx: ExtensionContext,
+  topic: string,
+  agentCount: number,
+): Promise<TeamSession> {
+  const id = `team-${Date.now().toString(36)}`;
+  const agents = classifyAgents(agentCount);
+
+  P.ensureDirs(ctx.cwd, id);
+
+  // Write session config
+  const config = {
+    id,
+    topic,
+    createdAt: Date.now(),
+    agents,
+    state: "forming" as TeamState,
+  };
+  fs.writeFileSync(P.configPath(ctx.cwd, id), JSON.stringify(config, null, 2));
+
+  const session: TeamSession = {
+    id,
+    startedAt: Date.now(),
+    topic,
+    agents,
+    state: "forming",
+    whiteboardDir: P.sessionDir(ctx.cwd, id),
+    lastWhiteboardUpdate: Date.now(),
+    activeAgent: null,
+    designatedImplementer: null,
+    agentRuntimes: new Map(),
+  };
+
+  // Initialize whiteboard (canonical implementation in whiteboard.ts)
+  initWhiteboard(session);
+
+  // Start write server for cross-process serialization (before spawning agents)
+  startWriteServer(session);
+
+  // Configure tmux pane border display
+  spawnSync("tmux", ["set-option", "-g", "pane-border-status", "bottom"]);
+  spawnSync("tmux", ["set-option", "-g", "pane-border-format",
+    "#[fg=#{?#{==:#{@pi_role},thinker},cyan,#{?#{==:#{@pi_role},critic},yellow,green}}]" +
+    "#{@pi_role} (#{@pi_name})#[default]"
+  ]);
+
+  // Spawn agents in tmux panes
+  await spawnAgents(session, ctx);
+
+  // Mark active
+  setTeamState(session, "active");
+  updateWhiteboardStatus(session, "Active");
+  sessions.set(id, session);
+
+  // Start file watcher
+  startWatcher(session, ctx);
+
+  // Start web dashboard
+  const port = await startDashboard(session);
+
+  return { session, port };
+}
+
+// ── Agent pane launching (shared by spawn + resume) ──────
+
+/** Launch one agent in a tmux pane. Used for both fresh sessions and resume. */
+async function launchAgentPane(
+  session: TeamSession,
+  agent: AgentConfig,
+  index: number,
+  cwd: string,
+  piBin: string,
+  opts?: { resume?: boolean; welcomeMessage?: string },
+): Promise<void> {
+  // Split pane — conductor stays in the original
+  spawnSync("tmux", ["split-window", index % 2 === 0 ? "-v" : "-h", "-c", cwd]);
+  spawnSync("tmux", ["select-layout", "tiled"]);
+
+  const paneResult = spawnSync("tmux", ["display-message", "-p", "#{pane_id}"]);
+  const paneId = paneResult.stdout.toString().trim();
+
+  // Set pane metadata — role + name as user options for border formatting
+  spawnSync("tmux", ["set-option", "-p", "-t", paneId, "@pi_role", agent.role]);
+  spawnSync("tmux", ["set-option", "-p", "-t", paneId, "@pi_name", agent.name]);
+
+  // Write system prompt
+  const systemPrompt = buildSystemPrompt(agent, session);
+  const promptFile = path.join(P.sessionDir(cwd, session.id), `prompt-${agent.name}.md`);
+  fs.writeFileSync(promptFile, systemPrompt, "utf-8");
+
+  // Write launch script
+  const launchScript = path.join(P.sessionDir(cwd, session.id), `launch-${agent.name}.sh`);
+  const sessionFile = path.join(P.sessionDir(cwd, session.id), `agent-${agent.name}.jsonl`);
+  const modelFlag = agent.model ? `--model ${agent.model}` : "";
+
+  const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
+  const initialTask = opts?.resume
+    ? `You are ${agent.name} (${agent.role}) resuming a team discussion. Read the whiteboard and pick up where you left off.`
+    : `You are ${agent.name} (${agent.role}) in a team discussing: ${session.topic.slice(0, 200)}. Read the whiteboard and contribute.`;
+
+  const script = `#!/usr/bin/env bash
+set -e
+# Set pane title (before Pi overrides it via OSC escape sequences)
+tmux select-pane -t "$TMUX_PANE" -T '${escapeQuotes(paneTitle)}'
+# Re-apply after Pi starts and sets its own title
+(sleep 2 && tmux select-pane -t "$TMUX_PANE" -T '${escapeQuotes(paneTitle)}') &
+export PI_AGENT_NAME='${agent.name}'
+export PI_TEAM_SESSION='${session.id}'
+export PI_TEAM_ROLE='${agent.role}'
+export PI_TEAM_TOPIC='${escapeQuotes(session.topic)}'
+export PI_TEAM_WHITEBOARD='${session.whiteboardDir}'
+exec ${piBin} \\
+  --session '${sessionFile}' \\
+  --name 'Team-${agent.name}' \\
+  --append-system-prompt '${promptFile}' \\
+  ${modelFlag} \\
+  --thinking ${agent.thinkingLevel || "medium"} \\
+  '${escapeQuotes(initialTask)}'
+`;
+  fs.writeFileSync(launchScript, script, { mode: 0o755 });
+
+  // Launch
+  spawnSync("tmux", ["send-keys", "-l", "-t", paneId, `bash ${launchScript}`]);
+  spawnSync("tmux", ["send-keys", "-t", paneId, "Enter"]);
+
+  // Record pane ID
+  fs.writeFileSync(
+    P.pidPath(cwd, session.id, agent.name),
+    `pane:${paneId}`,
+    "utf-8",
+  );
+
+  // Write inbox message
+  const inboxText = opts?.welcomeMessage
+    ?? `Welcome! Read the whiteboard at \`${session.whiteboardDir}/whiteboard.md\` and start contributing your analysis on: ${session.topic}`;
+  writeInbox(session, agent.name, {
+    from: "conductor",
+    text: inboxText,
+    timestamp: new Date().toISOString(),
+    read: false,
+  });
+
+  await sleep(2000);
+}
+
+async function spawnAgents(
+  session: TeamSession,
+  ctx: ExtensionContext,
+): Promise<void> {
+  if (!process.env.TMUX) {
+    throw new Error("TeamMode requires running inside tmux.");
+  }
+
+  const piBin = findPiBinary();
+
+  for (let i = 0; i < session.agents.length; i++) {
+    await launchAgentPane(session, session.agents[i], i, ctx.cwd, piBin);
+  }
+}
+
+function findPiBinary(): string {
+  // Check common locations
+  const candidates = [
+    process.execPath, // if running as pi binary itself
+  ];
+  
+  // Try to find pi via which/command
+  try {
+    const result = spawnSync("which", ["pi"], { encoding: "utf-8" });
+    if (result.status === 0 && result.stdout.trim()) {
+      return result.stdout.trim();
+    }
+  } catch {}
+
+  // Try nix store path
+  try {
+    const nixResult = spawnSync("sh", ["-c", "ls -d /nix/store/*pi*/bin/pi 2>/dev/null | head -1"], { encoding: "utf-8" });
+    if (nixResult.status === 0 && nixResult.stdout.trim()) {
+      return nixResult.stdout.trim();
+    }
+  } catch {}
+
+  // Fallback
+  return "pi";
+}
+
+// ── Inbox system ───────────────────────────────────────────
+
+interface InboxMessage {
+  from: string;
+  text: string;
+  timestamp: string;
+  read: boolean;
+}
+
+export function writeInbox(
+  session: TeamSession,
+  agentName: string,
+  message: InboxMessage,
+): void {
+  const filePath = P.inboxPath(process.cwd(), session.id, agentName);
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  let msgs: InboxMessage[] = [];
+  if (fs.existsSync(filePath)) {
+    try {
+      msgs = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+    } catch { /* ignore */ }
+  }
+  msgs.push(message);
+  fs.writeFileSync(filePath, JSON.stringify(msgs, null, 2));
+  // Push socket notification so agent can wake immediately (poll fallback if socket unavailable)
+  notifyAgent(session, agentName, "inbox");
+}
+
+export function readInbox(
+  session: TeamSession,
+  agentName: string,
+  markRead: boolean = true,
+): InboxMessage[] {
+  const filePath = P.inboxPath(process.cwd(), session.id, agentName);
+  if (!fs.existsSync(filePath)) return [];
+
+  try {
+    const all: InboxMessage[] = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+    if (markRead) {
+      for (const m of all) m.read = true;
+      fs.writeFileSync(filePath, JSON.stringify(all, null, 2));
+    }
+    return all;
+  } catch {
+    return [];
+  }
+}
+
+// ── Broadcast to all agents ────────────────────────────────
+
+export function broadcastToAll(
+  session: TeamSession,
+  from: string,
+  text: string,
+): void {
+  for (const agent of session.agents) {
+    if (agent.name === from) continue;
+    writeInbox(session, agent.name, {
+      from,
+      text,
+      timestamp: new Date().toISOString(),
+      read: false,
+    });
+  }
+}
+
+// ── Whiteboard watcher ─────────────────────────────────────
+
+function startWatcher(
+  session: TeamSession,
+  _ctx: ExtensionContext,
+): void {
+  const dirToWatch = P.sessionDir(process.cwd(), session.id);
+
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const changedFiles = new Set<string>();
+
+  try {
+    const watcher = fs.watch(dirToWatch, { recursive: true }, (_event, filename) => {
+      if (!filename) return;
+      // Ignore inbox files, runtime status, pids, jsonl sessions
+      if (
+        filename.includes("inboxes/") ||
+        filename.includes("runtime/") ||
+        filename.endsWith(".pid") ||
+        filename.endsWith(".jsonl") ||
+        filename === "consensus.json" ||
+        filename === "config.json"
+      ) return;
+
+      changedFiles.add(filename);
+
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        const files = [...changedFiles];
+        changedFiles.clear();
+        handleChanges(session, files);
+      }, 1500);
+    });
+
+    (session as any)._watcher = watcher;
+  } catch (err) {
+    console.error("TeamMode: watcher failed:", err);
+  }
+}
+
+async function handleChanges(
+  session: TeamSession,
+  changedFiles: string[],
+): Promise<void> {
+  // Suppress watcher during human injection (injectHumanMessage sets watcherSuppressUntil)
+  if (process.hrtime.bigint() < (session.watcherSuppressUntil ?? 0n)) {
+    return; // suppressed
+  }
+
+  // Consensus-trigger: topic containing "consensus-trigger" forces a consensus check
+  for (const f of changedFiles) {
+    if (f.startsWith("topics/")) {
+      const content = readFile(session, f);
+      if (content && content.includes("consensus-trigger")) {
+        // Reset stuck states before checking
+        if (session.state === "converged" || session.state === "summarizing" || session.state === "verifying") {
+          setTeamState(session, "active");
+        }
+        checkConsensus(session);
+        break;
+      }
+    }
+  }
+
+  // Check if summary was just written (summarizing or converged phase)
+  const hasNewSummary = changedFiles.some(f => /^summary(-\d+)?\.md$/.test(f));
+  if ((session.state === "summarizing" || session.state === "converged") && hasNewSummary) {
+    // Alpha wrote the summary — ask others to verify
+    setTeamState(session, "verifying");
+    updateWhiteboardStatus(session, "Verifying summary...");
+    if (conductorCtx) conductorCtx.ui.notify(`📝 Team ${session.id}: Summary written. Agents are verifying.`, "info");
+
+    for (let i = 1; i < session.agents.length; i++) {
+      writeInbox(session, session.agents[i].name, {
+        from: "conductor",
+        text: `Alpha has written the summary at \`${session.whiteboardDir}/summary.md\`. Please read it and verify. If accurate and complete, write \`[[VERIFY: APPROVED]] — <comment>\`. If something is missing or wrong, write \`[[VERIFY: REVISION_NEEDED]] — <specific issue>\`.`,
+        timestamp: new Date().toISOString(),
+        read: false,
+      });
+    }
+  }
+
+  // Check verification progress whenever any summary file changes (catches VERIFY votes
+  // that agents append during the "verifying" phase, where state != "summarizing")
+  // Bug #8: was only checking "summary.md" — missed round-specific summary-N.md files
+  const hasSummaryChange = changedFiles.some(f => /^summary(-\d+)?\.md$/.test(f));
+  if (hasSummaryChange) {
+    checkVerificationComplete(session);
+  }
+
+  // Determine author from the changed file
+  let author = "Someone";
+  for (const file of changedFiles) {
+    if (file.startsWith("topics/")) {
+      const content = readFile(session, file);
+      // Human guidance format: **Author**: Name
+      let m = content.match(/\*\*Author\*\*:\s*(.+)/);
+      // Agent topic format: ## [AgentName] or # [AgentName] Title
+      if (!m) m = content.match(/^#{1,2}\s*\[([^\]]+)\]/m);
+      if (m) { author = m[1]; break; }
+    }
+  }
+
+  // Notify all other agents via inbox
+  const filesList = changedFiles
+    .filter((f) => f.startsWith("topics/"))
+    .map((f) => f.replace("topics/", ""))
+    .join(", ");
+
+  if (filesList) {
+    broadcastToAll(
+      session,
+      "conductor",
+      `Whiteboard updated by **${author}**: ${filesList}. Check the whiteboard and contribute if you have substantive input.`,
+    );
+  }
+
+  // Parse for votes / spawn proposals FIRST (so consensus state is fresh)
+  for (const file of changedFiles) {
+    const content = readFile(session, file);
+    parseAndProcess(session, author, content);
+  }
+
+  // Push update to web dashboard AFTER parsing (so dashboard sees latest votes + state)
+  notifyDashboard(session);
+}
+
+// ── Content parsing ────────────────────────────────────────
+
+function parseAndProcess(
+  session: TeamSession,
+  author: string,
+  content: string,
+): void {
+  // ── User question gate ────────────────────────────────
+  // Before processing votes/consensus, check if an agent is asking the user.
+  const waitingMatch = content.match(/\[\[WAITING_FOR_USER:\s*(.+?)\]\]/);
+  if (waitingMatch && session.state === "active") {
+    setTeamState(session, "waiting_for_user");
+    updateWhiteboardStatus(session, `Awaiting user input: ${waitingMatch[1].trim()}`);
+    if (conductorCtx) {
+      conductorCtx.ui.notify(`⏳ Team ${session.id}: ${author} is waiting for your input: ${waitingMatch[1].trim()}`, "info");
+    }
+    // Broadcast to other agents so they know to pause
+    broadcastToAll(session, "conductor",
+      `⏳ ${author} asked the user a question: ${waitingMatch[1].trim()}. All progress on related matters is blocked until the user responds. Do NOT proceed — wait.`,
+    );
+    return; // do NOT process votes/consensus while waiting
+  }
+
+  // Check if user has responded (clears the waiting state)
+  const respondedMatch = content.match(/\[\[USER_RESPONDED\]\]/);
+  if (respondedMatch && session.state === "waiting_for_user") {
+    setTeamState(session, "active");
+    updateWhiteboardStatus(session, "Active (user responded)");
+    if (conductorCtx) {
+      conductorCtx.ui.notify(`✅ Team ${session.id}: User responded. Resuming discussion.`, "info");
+    }
+    broadcastToAll(session, "conductor",
+      "✅ The user has responded to the pending question. Resume work.",
+    );
+    return;
+  }
+
+  // Don't process votes/consensus while waiting for user
+  if (session.state === "waiting_for_user") return;
+  // NOTE: Vote parsing via [[VOTE: ...]] regex has been removed.
+  // Votes are now delivered via the team_vote tool over the Unix socket.
+
+  // Parse spawn proposals (tolerate markdown formatting)
+  const spawnRegex = /[*_]{0,2}\[\[PROPOSE:\s*SPAWN\s+(\w+)\s*"([^"]+)"\]\][*_]{0,2}/gi;
+  let spawnMatch;
+  while ((spawnMatch = spawnRegex.exec(content)) !== null) {
+    const role = spawnMatch[1] as AgentRole;
+    const reason = spawnMatch[2];
+    proposeSpawnInternal(session, author, role, reason);
+  }
+
+  // Consensus check is triggered by the vote socket handler (recordVoteInternal),
+  // not by file-watcher parsing. Votes are now delivered via team_vote tool.
+}
+
+// ── State persistence ──────────────────────────────────────
+
+function setTeamState(session: TeamSession, state: TeamState): void {
+  const prev = session.state;
+  // Validate transition (warn, don't block — backward compat)
+  if (prev !== state && !isValidTransition(prev, state)) {
+    console.warn(`teammode: state ${prev} → ${state} is unusual`);
+  }
+  // Persist to config.json first
+  try {
+    const cfg = JSON.parse(fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"));
+    cfg.state = state;
+    // Sync designatedImplementer if execute/release functions called this
+    if (state === "executing" && session.designatedImplementer) {
+      cfg.designatedImplementer = session.designatedImplementer;
+    } else if (state === "active") {
+      cfg.designatedImplementer = null;
+    }
+    fs.writeFileSync(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2), "utf-8");
+    // Update in-memory state only after persistence succeeds
+    session.state = state;
+  } catch (e) {
+    console.error("teammode: setTeamState failed:", e);
+    return; // state unchanged, safe to retry
+  }
+  // Update UI status so starship footer reflects current state
+  if (conductorCtx) {
+    if (state === "forming" || state === "complete" || state === "stopped") {
+      conductorCtx.ui.setStatus("teammode", undefined);
+    } else {
+      const suffix = state === "executing" ? ` · implementer: ${session.designatedImplementer || "?"}` : "";
+      conductorCtx.ui.setStatus("teammode",
+        conductorCtx.ui.theme.fg("accent", `👥 ${session.agents.length} agents · ${state}${suffix}`));
+    }
+  }
+  notifyDashboard(session);
+}
+
+// ── State machine transition table ────────────────────────
+// Each state lists its allowed next states. Used for validation (warn only).
+const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
+  forming: ["active", "stopped"],
+  active: ["converged", "waiting_for_user", "executing", "stopped"],
+  converged: ["summarizing", "verifying", "active", "stopped"],
+  waiting_for_user: ["active"],
+  summarizing: ["verifying", "active", "stopped"],
+  verifying: ["complete", "active", "stopped"],
+  executing: ["active", "stopped"],
+  complete: ["active"],
+  stopped: ["active"],
+};
+
+function isValidTransition(current: TeamState, next: TeamState): boolean {
+  const allowed = VALID_TRANSITIONS[current];
+  return allowed ? allowed.includes(next) : true; // unknown states: allow
+}
+
+/** Set the designated implementer and enter executing state */
+export function setDesignatedImplementer(session: TeamSession, agentName: string): void {
+  // Block execution during active consensus transitions.
+  // Allow during "verifying" — human may need to designate implementer to fix bugs.
+  if (session.state === "summarizing" || session.state === "converged") {
+    console.error("teammode: cannot execute during", session.state);
+    return;
+  }
+  try {
+    const cfg = JSON.parse(fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"));
+    cfg.designatedImplementer = agentName;
+    cfg.state = "executing";
+    fs.writeFileSync(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2), "utf-8");
+    // Only after persistence succeeds:
+    session.designatedImplementer = agentName;
+    session.state = "executing";
+  } catch (e) {
+    console.error("teammode: setDesignatedImplementer failed:", e);
+    return; // abort, state unchanged, safe to retry
+  }
+  // Use setTeamState for UI sync + notify + validation
+  setTeamState(session, "executing");
+  // Record in append-only timeline
+  appendConsensusEvent(session, {
+    type: "execution_begin", agent: agentName, ts: Date.now(),
+  });
+  // Broadcast to all agents
+  for (const agent of session.agents) {
+    writeInbox(session, agent.name, {
+      from: "conductor",
+      text: `🔨 ${agentName} is now the designated implementer. Do not edit project files unless you are ${agentName}.`,
+      ts: Date.now(),
+    });
+  }
+  if (conductorCtx) {
+    conductorCtx.ui.notify(`✋ ${agentName} is now the implementer.`, "info");
+  }
+  notifyDashboard(session);
+}
+
+/** Clear the designated implementer and return to active state */
+export function clearDesignatedImplementer(session: TeamSession): void {
+  const releasedName = session.designatedImplementer || "Implementer";
+  try {
+    const cfg = JSON.parse(fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"));
+    cfg.designatedImplementer = null;
+    cfg.state = "active";
+    fs.writeFileSync(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2), "utf-8");
+    // Only after persistence succeeds:
+    session.designatedImplementer = null;
+    session.state = "active";
+  } catch (e) {
+    console.error("teammode: clearDesignatedImplementer failed:", e);
+    return; // abort, state unchanged, safe to retry
+  }
+  // Use setTeamState for UI sync + notify + validation
+  setTeamState(session, "active");
+  // Record in append-only timeline
+  appendConsensusEvent(session, {
+    type: "execution_end", agent: releasedName, ts: Date.now(),
+  });
+  // Broadcast to all agents
+  for (const agent of session.agents) {
+    writeInbox(session, agent.name, {
+      from: "conductor",
+      text: `🔓 ${releasedName} released. Execution phase ended — back to discussion.`,
+      ts: Date.now(),
+    });
+  }
+  if (conductorCtx) {
+    conductorCtx.ui.notify(`✅ ${releasedName} released.`, "info");
+  }
+  notifyDashboard(session);
+}
+
+// ── Consensus (consensus.jsonl timeline) ──────────────────
+
+import type { ConsensusEvent } from "./types.ts";
+
+/** Read all events from consensus.jsonl, migrate legacy if needed */
+function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
+  const jsonlPath = P.consensusJsonlPath(process.cwd(), session.id);
+  const legacyPath = P.consensusPath(process.cwd(), session.id);
+
+  // Auto-migrate legacy consensus.json to jsonl
+  if (!fs.existsSync(jsonlPath) && fs.existsSync(legacyPath)) {
+    try {
+      const legacy = JSON.parse(fs.readFileSync(legacyPath, "utf-8"));
+      const agentNames = new Set(session.agents.map((a) => a.name));
+      const events: ConsensusEvent[] = [];
+      events.push({ type: "round_start", round: 1, ts: Date.now() });
+      for (const v of legacy.votes || []) {
+        if (v.agent && v.type && agentNames.has(v.agent)) {
+          events.push({
+            type: "vote", round: 1, agent: v.agent,
+            vote: v.type === "converged" ? "converged" : "needs_discussion",
+            reason: v.reason, ts: v.timestamp || Date.now(),
+          });
+        }
+      }
+      // Write migrated events
+      const lines = events.map((e) => JSON.stringify(e) + "\n").join("");
+      fs.writeFileSync(jsonlPath, lines);
+      // Rename legacy file
+      fs.renameSync(legacyPath, legacyPath + ".bak");
+    } catch { /* migration failed — start fresh */ }
+  }
+
+  if (!fs.existsSync(jsonlPath)) return [];
+  try {
+    const content = fs.readFileSync(jsonlPath, "utf-8");
+    return content.split("\n").filter(Boolean).map((line) => {
+      try { return JSON.parse(line) as ConsensusEvent; } catch { return null; }
+    }).filter(Boolean) as ConsensusEvent[];
+  } catch {
+    return [];
+  }
+}
+
+/** Append one event to consensus.jsonl */
+function appendConsensusEvent(session: TeamSession, event: ConsensusEvent): void {
+  const jsonlPath = P.consensusJsonlPath(process.cwd(), session.id);
+  // Ensure directory exists
+  const dir = path.dirname(jsonlPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  // Append is atomic on Linux for writes ≤ PIPE_BUF
+  fs.appendFileSync(jsonlPath, JSON.stringify(event) + "\n");
+}
+
+/** Get current round number from events */
+function getCurrentRound(session: TeamSession): number {
+  const events = readConsensusEvents(session);
+  let maxRound = 0;
+  for (const e of events) {
+    if ("round" in e && typeof (e as any).round === "number") {
+      maxRound = Math.max(maxRound, (e as any).round);
+    }
+  }
+  // If latest event for maxRound is consensus_reached, start new round
+  const roundEvents = events.filter((e) => (e as any).round === maxRound);
+  const hasConsensusReached = roundEvents.some((e) => e.type === "consensus_reached");
+  if (hasConsensusReached) return maxRound + 1;
+  if (maxRound === 0) return 1;
+  return maxRound;
+}
+
+/** Get votes for a specific round, filtered by valid agent names, deduped to latest per agent */
+function getRoundVotes(session: TeamSession, round: number): { agent: string; vote: "converged" | "needs_discussion"; reason?: string; ts: number }[] {
+  const events = readConsensusEvents(session);
+  const agentNames = new Set(session.agents.map((a) => a.name));
+  // Get all valid votes for this round
+  const allVotes = events
+    .filter((e): e is ConsensusEvent & { type: "vote" } =>
+      e.type === "vote" && (e as any).round === round
+    )
+    .filter((e) => agentNames.has(e.agent))
+    .map((e) => ({ agent: e.agent, vote: e.vote, reason: e.reason, ts: e.ts }));
+  // Dedup: keep only latest vote per agent (append-only friendly)
+  const latestPerAgent = new Map<string, typeof allVotes[0]>();
+  for (const v of allVotes) {
+    const existing = latestPerAgent.get(v.agent);
+    if (!existing || v.ts > existing.ts) {
+      latestPerAgent.set(v.agent, v);
+    }
+  }
+  return Array.from(latestPerAgent.values());
+}
+
+function recordVoteInternal(
+  session: TeamSession,
+  vote: { agent: string; type: "converged" | "needs_discussion"; timestamp: number; reason?: string }
+): void {
+  const round = getCurrentRound(session);
+  appendConsensusEvent(session, {
+    type: "vote", round,
+    agent: vote.agent,
+    vote: vote.type === "converged" ? "converged" : "needs_discussion",
+    reason: vote.reason,
+    ts: vote.timestamp,
+  });
+  // Trigger consensus check
+  checkConsensus(session);
+}
+
+function proposeSpawnInternal(
+  session: TeamSession,
+  proposedBy: string,
+  role: AgentRole,
+  reason: string,
+): void {
+  // Delegate to existing logic — spawn proposals use separate file
+  const spawnPath = P.consensusPath(process.cwd(), session.id).replace(".json", "-spawns.json");
+  let spawns: any[] = [];
+  try { spawns = JSON.parse(fs.readFileSync(spawnPath, "utf-8")); } catch {}
+  const proposal = {
+    id: `spawn-${Date.now().toString(36)}`,
+    proposedBy, role, reason,
+    votes: {} as Record<string, string>,
+    status: "pending",
+  };
+  spawns.push(proposal);
+  writeFileAtomic(spawnPath, JSON.stringify(spawns, null, 2));
+
+  broadcastToAll(session, "conductor",
+    `**${proposedBy}** proposes spawning a new **${role}** agent. Reason: ${reason}. ` +
+    `Vote by writing [[APPROVE_SPAWN: ${proposal.id}]] or [[REJECT_SPAWN: ${proposal.id}]] with your reasoning.`
+  );
+}
+
+function checkConsensus(session: TeamSession): void {
+  // State guard: only check consensus in active state
+  // (handles Option C mutual exclusion + recordVoteInternal guard)
+  if (session.state !== "active") return;
+
+  // Auto-recover from stuck "summarizing" state (summary never written)
+  if (session.state === "summarizing") {
+    const events = readConsensusEvents(session);
+    const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+    if (lastConsensus && lastConsensus.type === "consensus_reached") {
+      const summaryFile = `summary-${lastConsensus.round}.md`;
+      const summaryExists = fs.existsSync(path.join(session.whiteboardDir, summaryFile));
+      const elapsed = Date.now() - lastConsensus.ts;
+      if (!summaryExists) {
+        // Nudge Alpha at 30s
+        if (elapsed > 30_000 && elapsed < 60_000) {
+          writeInbox(session, session.agents[0].name, {
+            from: "conductor",
+            text: `⏰ Reminder: you are the initiator for round ${lastConsensus.round}. Please write the summary to \`summary-${lastConsensus.round}.md\`.`,
+            timestamp: new Date().toISOString(), read: false,
+          });
+        }
+        // Auto-recover at 60s
+        if (elapsed > 60_000) {
+          setTeamState(session, "active");
+          updateWhiteboardStatus(session, `Active (round ${lastConsensus.round} summary skipped — resuming discussion)`);
+          if (conductorCtx) conductorCtx.ui.notify(`⏰ Auto-recovered: round ${lastConsensus.round} summary was never written. Resuming.`, "info");
+          return;
+        }
+      }
+    }
+  }
+
+  if (session.state !== "active") return;
+
+  const round = getCurrentRound(session);
+  const votes = getRoundVotes(session, round);
+  const converged = votes.filter((v) => v.vote === "converged").length;
+  const totalAgents = session.agents.length;
+
+  // Check if round already has a final_call or consensus_reached
+  const events = readConsensusEvents(session);
+  const roundEvents = events.filter((e) => (e as any).round === round);
+  const hasFinalCall = roundEvents.some((e) => e.type === "final_call");
+  const hasConsensus = roundEvents.some((e) => e.type === "consensus_reached");
+
+  if (hasConsensus) return; // Round already concluded
+
+  if (converged >= totalAgents) {
+    if (!hasFinalCall) {
+      // First time: issue FINAL_CALL event
+      appendConsensusEvent(session, { type: "final_call", round, ts: Date.now() });
+
+      // Broadcast to non-voters
+      const nonVoters = session.agents.filter((a) =>
+        !votes.some((v) => v.agent === a.name && v.vote === "converged")
+      );
+      for (const agent of nonVoters) {
+        writeInbox(session, agent.name, {
+          from: "conductor",
+          text: `🎯 [[FINAL_CALL]] Consensus is building (${converged}/${totalAgents} converged) in round ${round}. ` +
+            `If you have a dissenting view, use the team_vote tool with needs_discussion immediately. ` +
+            `No action needed if you agree.`,
+          timestamp: new Date().toISOString(),
+          read: false,
+        });
+      }
+      if (conductorCtx) {
+        conductorCtx.ui.notify(`🎯 Team ${session.id}: FINAL_CALL issued for round ${round}.`, "info");
+      }
+      // Schedule re-check after FINAL_CALL wait period (Bug #5: without this,
+      // if no further votes arrive after the 5s window, consensus never triggers)
+      setTimeout(() => {
+        if (session.state === "active") checkConsensus(session);
+      }, 5500);
+      return;
+    }
+
+    // FINAL_CALL was issued — check if 5s have passed
+    const finalCallEvent = roundEvents.find((e) => e.type === "final_call")!;
+    if (Date.now() - finalCallEvent.ts < 5000) return;
+
+    // Re-read votes — an agent might have voted NEEDS_DISCUSSION during the wait
+    const votesAfterWait = getRoundVotes(session, round);
+    const needsDiscussionAfterWait = votesAfterWait.filter((v) => v.vote === "needs_discussion");
+    if (needsDiscussionAfterWait.length > 0) {
+      // Consensus voided — start new round
+      appendConsensusEvent(session, {
+        type: "consensus_reached",
+        round, outcome: "needs_discussion",
+        voters: [...new Set(votesAfterWait.map((v) => v.agent))],
+        ts: Date.now(),
+      });
+      if (conductorCtx) {
+        conductorCtx.ui.notify(`🔄 Round ${round} voided — NEEDS_DISCUSSION after FINAL_CALL. New round starting.`, "info");
+      }
+      broadcastToAll(session, "conductor",
+        `🔄 Round ${round} consensus voided. A dissenting vote was cast during the FINAL_CALL wait. ` +
+        `Starting round ${round + 1} for fresh discussion.`
+      );
+      return;
+    }
+
+    // Gate passed: write consensus_reached event
+    appendConsensusEvent(session, {
+      type: "consensus_reached",
+      round,
+      outcome: "converged",
+      voters: [...new Set(votes.filter((v) => v.vote === "converged").map((v) => v.agent))],
+      ts: Date.now(),
+    });
+
+    setTeamState(session, "converged");
+    updateWhiteboardStatus(session, `Consensus reached (round ${round}) — waiting for summary...`);
+    if (conductorCtx) {
+      conductorCtx.ui.notify(`🎯 Team ${session.id}: Consensus reached in round ${round}!`, "info");
+    }
+
+    // Ask Alpha to summarize
+    writeInbox(session, session.agents[0].name, {
+      from: "conductor",
+      text: `Consensus reached in round ${round}! You are the initiator. ` +
+        `Please write a comprehensive final summary to \`${session.whiteboardDir}/summary-${round}.md\` ` +
+        `covering:\n1. Core question and context\n2. Key findings and conclusions\n` +
+        `3. Dissenting perspectives\n4. Open questions\n5. Recommendations\n\n` +
+        `When done, notify the team.`,
+      timestamp: new Date().toISOString(),
+      read: false,
+    });
+
+    // Tell others about it
+    for (let i = 1; i < session.agents.length; i++) {
+      writeInbox(session, session.agents[i].name, {
+        from: "conductor",
+        text: `Consensus reached in round ${round}! **Alpha** is writing the summary. Please wait for verification instructions.`,
+        timestamp: new Date().toISOString(),
+        read: false,
+      });
+    }
+  } else if (converged >= Math.ceil(totalAgents * 0.6)) {
+    if (conductorCtx) {
+      conductorCtx.ui.notify(`🎯 Team ${session.id}: Round ${round} building — ${converged}/${totalAgents} converged.`, "info");
+    }
+    updateWhiteboardStatus(session, `Round ${round}: ${converged}/${totalAgents} converged`);
+    notifyDashboard(session);
+  }
+}
+
+function checkVerificationComplete(session: TeamSession): void {
+  if (session.state !== "verifying") return;
+  // Find the most recent completed round's summary
+  const events = readConsensusEvents(session);
+  const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+  if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
+  const summaryRound = lastConsensus.round;
+  const summaryContent = readFile(session, `summary-${summaryRound}.md`);
+  if (!summaryContent) return;
+
+  const verifyRegex = /[*_]{0,2}\[\[VERIFY:\s*(APPROVED|REVISION_NEEDED)\]\][*_]{0,2}/gi;
+  const approvals: string[] = [];
+  let match;
+  while ((match = verifyRegex.exec(summaryContent)) !== null) {
+    if (match[1] === "APPROVED") approvals.push(match[1]);
+  }
+
+  const neededApprovals = session.agents.length - 1; // everyone except Alpha
+  if (approvals.length >= neededApprovals) {
+    setTeamState(session, "complete");
+    updateWhiteboardStatus(session, `Complete ✓ (round ${summaryRound})`);
+    if (conductorCtx) {
+      const summaryPreview = summaryContent.slice(0, 200);
+      conductorCtx.ui.notify(`✅ Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${summaryRound}.md`, "info");
+    }
+    broadcastToAll(session, "conductor", `All agents have verified the summary (round ${summaryRound}). Discussion complete!`);
+  }
+}
+
+// ── Human injection ────────────────────────────────────────
+
+export async function injectHumanMessage(
+  session: TeamSession,
+  message: string,
+): Promise<void> {
+  // Clear waiting-for-user or consensus states — the user is responding
+  if (session.state === "waiting_for_user" || session.state === "summarizing" ||
+      session.state === "verifying" || session.state === "complete" || session.state === "converged") {
+    setTeamState(session, "active");
+    updateWhiteboardStatus(session, "Active (user responded)");
+  }
+  // Write to whiteboard as a topic
+  const topicSlug = `human-input-${Date.now().toString(36)}`;
+  const topicDir = P.topicsDir(process.cwd(), session.id);
+  const topicFile = path.join(topicDir, `${topicSlug}.md`);
+
+  // Count existing topics for ordering
+  const existingTopics = fs.existsSync(topicDir)
+    ? fs.readdirSync(topicDir).filter((f) => f.endsWith(".md")).length
+    : 0;
+  const topicNum = String(existingTopics + 1).padStart(3, "0");
+  const fileName = `${topicNum}-${topicSlug}.md`;
+
+  const content = `# Human Guidance
+
+**Author**: Human (Conductor)
+**Created**: ${new Date().toISOString()}
+
+---
+
+${message}
+`;
+  writeFileAtomic(path.join(topicDir, fileName), content);
+
+  // Update whiteboard index — serialized to avoid race with agent writes
+  const wb = readFile(session, "whiteboard.md");
+  const updated = wb + `\n- **[[topics/${fileName}]]** — Human Guidance`;
+  writeFileSerialized(
+    P.whiteboardPath(process.cwd(), session.id),
+    updated,
+  );
+
+  // Don't broadcast — the file watcher will handle notification.
+  // But write directly to inboxes so agents see it immediately
+  // (before the 1.5s watcher debounce). Use a single message.
+  broadcastToAll(
+    session,
+    "conductor",
+    `Human (Conductor) provided guidance: [[topics/${fileName}]]. Read the whiteboard.`,
+  );
+
+  // Suppress the watcher from also broadcasting this change
+  session.watcherSuppressUntil = process.hrtime.bigint() + BigInt(10_000_000_000); // 10s
+}
+
+// ── Stop team ──────────────────────────────────────────────
+
+export async function stopTeam(session: TeamSession): Promise<void> {
+  setTeamState(session, "stopped");
+  updateWhiteboardStatus(session, "Stopped by conductor");
+
+  broadcastToAll(
+    session,
+    "conductor",
+    "Team session stopped by the conductor. Thank you for your contributions.",
+  );
+
+  // Kill tmux panes and clean up PID files
+  for (const agent of session.agents) {
+    const paneId = getPaneId(process.cwd(), session.id, agent.name);
+    if (paneId) {
+      try {
+        spawnSync("tmux", ["kill-pane", "-t", paneId]);
+      } catch { /* ignore */ }
+    }
+    // Remove PID file so stale-session detection works
+    try {
+      const pidPath = P.pidPath(process.cwd(), session.id, agent.name);
+      if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
+    } catch { /* ignore */ }
+  }
+
+  // Clean up watcher
+  const watcher = (session as any)._watcher;
+  if (watcher) watcher.close();
+
+  // Clean up write socket server
+  const server = (session as any).writeServer;
+  if (server) {
+    server.close();
+    try { fs.unlinkSync(socketPath(session)); } catch { /* ignore */ }
+  }
+
+  // Stop dashboard
+  stopDashboard();
+
+  sessions.delete(session.id);
+}
+
+// ── Resume ─────────────────────────────────────────────────
+
+export async function resumeSession(
+  sessionId: string,
+  ctx: ExtensionContext,
+): Promise<TeamSession | null> {
+  const configPath_ = P.configPath(ctx.cwd, sessionId);
+  if (!fs.existsSync(configPath_)) return null;
+
+  const config = JSON.parse(fs.readFileSync(configPath_, "utf-8"));
+  const wbContent = readFileRaw(P.whiteboardPath(ctx.cwd, sessionId));
+
+  const session: TeamSession = {
+    id: sessionId,
+    startedAt: config.createdAt,
+    topic: config.topic,
+    agents: config.agents,
+    state: config.state || "active",
+    whiteboardDir: P.sessionDir(ctx.cwd, sessionId),
+    lastWhiteboardUpdate: Date.now(),
+    activeAgent: null,
+    designatedImplementer: config.designatedImplementer || null,
+    agentRuntimes: new Map(),
+  };
+
+  // Kill any stale agent panes from a previous run
+  for (const agent of session.agents) {
+    const oldPaneId = getPaneId(ctx.cwd, sessionId, agent.name);
+    if (oldPaneId) {
+      try { spawnSync("tmux", ["kill-pane", "-t", oldPaneId]); } catch { /* ignore */ }
+    }
+  }
+
+  // Re-spawn all agents — they resume their session files with --resume
+  const piBin = findPiBinary();
+  for (let i = 0; i < session.agents.length; i++) {
+    await launchAgentPane(session, session.agents[i], i, ctx.cwd, piBin, {
+      resume: true,
+      welcomeMessage: `Welcome back! The team session has been resumed. Read the whiteboard at \`${session.whiteboardDir}/whiteboard.md\` and pick up where you left off.`,
+    });
+  }
+
+  // Restore state: preserve executing/summarizing, reset stopped/complete to active
+  const originalState = config.state || "active";
+  const restoreState = (originalState === "stopped" || originalState === "complete") ? "active" : originalState;
+  setTeamState(session, restoreState);
+  updateWhiteboardStatus(session, "Resumed");
+
+  sessions.set(sessionId, session);
+  startWatcher(session, ctx);
+  startWriteServer(session); // restart socket server for resumed session
+
+  ctx.ui.setStatus("teammode",
+    ctx.ui.theme.fg("accent", `👥 ${session.agents.length} agents · ${session.state}`));
+
+  // Restart the web dashboard
+  const port = await startDashboard(session);
+
+  return { session, port };
+}
+
+// ── Spawn a new agent mid-session ──────────────────────────
+
+export async function spawnAgent(
+  session: TeamSession,
+  role: AgentRole,
+  reason: string,
+  ctx: ExtensionContext,
+): Promise<AgentConfig | null> {
+  const existingNames = session.agents.map((a) => a.name);
+  const name = AGENT_NAMES.find((n) => !existingNames.includes(n)) ||
+    `Agent-${session.agents.length + 1}`;
+
+  const rd = ROLE_DEFAULTS[role];
+  const agent: AgentConfig = { name, role, model: rd.modelHint, thinkingLevel: rd.thinkingLevel };
+  session.agents.push(agent);
+
+  // Split new tmux pane
+  spawnSync("tmux", [
+    "split-window",
+    session.agents.length % 2 === 0 ? "-v" : "-h",
+    "-c", ctx.cwd,
+  ]);
+  spawnSync("tmux", ["select-layout", "tiled"]);
+
+  const paneResult = spawnSync("tmux", ["display-message", "-p", "#{pane_id}"]);
+  const paneId = paneResult.stdout.toString().trim();
+
+  // Set pane metadata for border formatting
+  spawnSync("tmux", ["set-option", "-p", "-t", paneId, "@pi_role", agent.role]);
+  spawnSync("tmux", ["set-option", "-p", "-t", paneId, "@pi_name", agent.name]);
+
+  // Write system prompt and launch script
+  const promptFile = path.join(P.sessionDir(ctx.cwd, session.id), `prompt-${agent.name}.md`);
+  const systemPrompt = buildSystemPrompt(agent, session);
+  fs.writeFileSync(promptFile, systemPrompt, "utf-8");
+
+  const piBin = findPiBinary();
+  const launchScript = path.join(P.sessionDir(ctx.cwd, session.id), `launch-${agent.name}.sh`);
+  const sessionFilePath = path.join(P.sessionDir(ctx.cwd, session.id), `agent-${agent.name}.jsonl`);
+  const modelFlag = agent.model ? `--model ${agent.model}` : "";
+  const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
+  const initialTask = `You are joining a team discussing: ${session.topic.slice(0, 200)}. Reason: ${reason}. Read the whiteboard and contribute.`;
+
+  const script = `#!/usr/bin/env bash
+set -e
+tmux select-pane -t "$TMUX_PANE" -T '${escapeQuotes(paneTitle)}'
+(sleep 2 && tmux select-pane -t "$TMUX_PANE" -T '${escapeQuotes(paneTitle)}') &
+export PI_AGENT_NAME='${agent.name}'
+export PI_TEAM_SESSION='${session.id}'
+export PI_TEAM_ROLE='${agent.role}'
+export PI_TEAM_TOPIC='${escapeQuotes(session.topic)}'
+export PI_TEAM_WHITEBOARD='${session.whiteboardDir}'
+exec ${piBin} \\
+  --session '${sessionFilePath}' \\
+  --name 'Team-${agent.name}' \\
+  --append-system-prompt '${promptFile}' \\
+  ${modelFlag} \\
+  --thinking ${agent.thinkingLevel || "medium"} \\
+  '${escapeQuotes(initialTask)}'
+`;
+  fs.writeFileSync(launchScript, script, { mode: 0o755 });
+
+  spawnSync("tmux", ["send-keys", "-l", "-t", paneId, `bash ${launchScript}`]);
+  spawnSync("tmux", ["send-keys", "-t", paneId, "Enter"]);
+
+  fs.writeFileSync(P.pidPath(ctx.cwd, session.id, agent.name), `pane:${paneId}`, "utf-8");
+  await sleep(2000);
+
+  // Update config
+  const config = JSON.parse(
+    fs.readFileSync(P.configPath(ctx.cwd, session.id), "utf-8"),
+  );
+  config.agents = session.agents;
+  fs.writeFileSync(
+    P.configPath(ctx.cwd, session.id),
+    JSON.stringify(config, null, 2),
+  );
+
+  // Add to whiteboard
+  const wb = readFile(session, "whiteboard.md");
+  writeFileAtomic(
+    P.whiteboardPath(process.cwd(), session.id),
+    wb + `\n\n**${agent.name}** (${agent.role}) joined: ${reason}`,
+  );
+
+  // Welcome inbox message
+  writeInbox(session, agent.name, {
+    from: "conductor",
+    text: `Welcome! You're joining a team discussion on: **${session.topic}**\nReason: ${reason}\n\nRead the whiteboard and contribute.`,
+    timestamp: new Date().toISOString(),
+    read: false,
+  });
+
+  return agent;
+}
+
+// ── Status display ─────────────────────────────────────────
+
+export function getTeamStatusText(session: TeamSession): string {
+  const round = getCurrentRound(session);
+  const votes = getRoundVotes(session, round);
+  const converged = votes.filter((v) => v.vote === "converged").length;
+  return `👥 ${session.agents.length} agents · ${session.state} · round ${round} · ${converged}/${session.agents.length} converged`;
+}
+
+/** Backward-compat: used by index.ts /team status */
+export function readConsensusFile(session: TeamSession): { votes: { agent: string; type: string }[] } {
+  const round = getCurrentRound(session);
+  const votes = getRoundVotes(session, round);
+  return {
+    votes: votes.map((v) => ({ agent: v.agent, type: v.vote })),
+  };
+}
+
+// ── Unix Socket Write Server ───────────────────────────────
+
+/** Path for the Unix domain socket — deterministic from session dir */
+function socketPath(session: TeamSession): string {
+  return path.join(session.whiteboardDir, "write.sock");
+}
+
+function startWriteServer(session: TeamSession): void {
+  const sockPath = socketPath(session);
+  // Remove stale socket file if present
+  try { fs.unlinkSync(sockPath); } catch { /* didn't exist */ }
+
+  // Track agent sockets for push notifications
+  const agentSockets = new Map<string, Socket>();
+  (session as any).agentSockets = agentSockets;
+
+  const server = createServer((socket: Socket) => {
+    let subscribedAgent: string | null = null;
+    let buf = "";
+    socket.on("data", (data: Buffer) => {
+      buf += data.toString();
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        try {
+          const msg = JSON.parse(line);
+          if (msg.op === "subscribe") {
+            subscribedAgent = msg.agent;
+            agentSockets.set(msg.agent, socket);
+            socket.write(JSON.stringify({ ok: true }) + "\n");
+          } else if (msg.op === "notify") {
+            // Forward notification to target agent's subscribed socket
+            const targetSock = agentSockets.get(msg.agent);
+            if (targetSock && !targetSock.destroyed) {
+              try { targetSock.write(JSON.stringify({ op: "notify", type: msg.type || "inbox" }) + "\n"); } catch { /* ignore */ }
+            }
+            socket.write(JSON.stringify({ ok: true }) + "\n");
+          } else if (msg.op === "vote" && msg.agent) {
+            recordVoteInternal(session, {
+              agent: msg.agent,
+              type: msg.vote,
+              timestamp: Date.now(),
+              reason: msg.reason,
+            });
+            notifyDashboard(session);
+            socket.write(JSON.stringify({ ok: true }) + "\n");
+          } else {
+            handleWriteOp(session, msg)
+              .then((result) => socket.write(JSON.stringify(result) + "\n"))
+              .catch((e) =>
+                socket.write(
+                  JSON.stringify({ ok: false, error: e.message }) + "\n",
+                ),
+              );
+          }
+        } catch (e: any) {
+          socket.write(
+            JSON.stringify({ ok: false, error: e.message }) + "\n",
+          );
+        }
+      }
+    });
+    socket.on("error", () => {
+      if (subscribedAgent) agentSockets.delete(subscribedAgent);
+    });
+    socket.on("close", () => {
+      if (subscribedAgent) agentSockets.delete(subscribedAgent);
+    });
+  });
+  server.listen(sockPath);
+  (session as any).writeServer = server;
+}
+
+/** Push a notification to a specific agent via their persistent socket. */
+export function notifyAgent(session: TeamSession, agentName: string, type: string): void {
+  const agentSockets = (session as any).agentSockets as Map<string, Socket> | undefined;
+  const sock = agentSockets?.get(agentName);
+  if (sock && !sock.destroyed) {
+    try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch { /* socket write failed */ }
+  }
+}
+
+async function handleWriteOp(
+  session: TeamSession,
+  msg: any,
+): Promise<object> {
+  const target = path.join(
+    session.whiteboardDir,
+    msg.path || "whiteboard.md",
+  );
+  // Path traversal protection
+  if (!target.startsWith(session.whiteboardDir)) {
+    return { ok: false, error: "Path outside session directory" };
+  }
+  let content = msg.content;
+  if (msg.op === "whiteboard_write" && msg.section) {
+    const existing = fs.existsSync(target)
+      ? fs.readFileSync(target, "utf-8")
+      : "";
+    content = applySectionInsert(existing, msg.section, msg.content);
+  }
+  // Guard: reject writes with undefined/null content before they crash the conductor
+  if (content === undefined || content === null) {
+    return { ok: false, error: "content is required and must be a string" };
+  }
+  await writeFileSerialized(target, content);
+  return { ok: true };
+}
+
+function applySectionInsert(
+  current: string,
+  section: string,
+  content: string,
+): string {
+  const markers: Record<string, string> = {
+    "status": "## Status",
+    "topics": "## Topics",
+    "open-questions": "## Open Questions",
+    "decisions": "## Decisions",
+    "contributions": "## Topics",
+    "vote": "## Convergence Points",
+  };
+  const marker = markers[section];
+  if (!marker) return current + "\n\n" + content;
+
+  if (section === "status") {
+    return current.replace(/## Status:.*/, `## Status: ${content}`);
+  }
+
+  const startIdx = current.indexOf(marker);
+  if (startIdx === -1) return current + "\n\n" + content;
+
+  const nextSectionIdx = current.indexOf("\n## ", startIdx + marker.length);
+  const insertIdx =
+    nextSectionIdx === -1 ? current.length : nextSectionIdx;
+
+  return (
+    current.slice(0, insertIdx) + "\n" + content + "\n" + current.slice(insertIdx)
+  );
+}
+
+// ── Helpers ────────────────────────────────────────────────
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function escapeQuotes(s: string): string {
+  return s.replace(/'/g, "'\\''");
+}
+
+function readFile(session: TeamSession, relativePath: string): string {
+  try {
+    return fs.readFileSync(
+      path.join(session.whiteboardDir, relativePath),
+      "utf-8",
+    );
+  } catch {
+    return "";
+  }
+}
+
+function readFileRaw(absolutePath: string): string {
+  try {
+    return fs.readFileSync(absolutePath, "utf-8");
+  } catch {
+    return "";
+  }
+}
+
+function getPaneId(
+  _cwd: string,
+  _sessionId: string,
+  _agentName: string,
+): string | null {
+  // We can't easily get pane IDs after the fact without storing them.
+  // For now, rely on the PID file that stored pane info.
+  const pidFilePath = path.join(
+    P.sessionDir(_cwd, _sessionId),
+    `${_agentName.replace(/[^a-zA-Z0-9_-]/g, "_")}.pid`,
+  );
+  try {
+    const content = fs.readFileSync(pidFilePath, "utf-8");
+    const match = content.match(/pane:(.+)/);
+    return match ? match[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+

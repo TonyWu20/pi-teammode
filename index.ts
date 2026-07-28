@@ -1,0 +1,1072 @@
+/**
+ * TeamMode Extension — Collaborative multi-agent discussion network.
+ *
+ * Dual-role: Same extension runs as BOTH conductor and teammate agent.
+ * Role detected via PI_AGENT_NAME env var.
+ *
+ * Conductor commands:
+ *   /team start <N> "<topic>"    — Launch N agents
+ *   /team status                  — Show whiteboard + consensus
+ *   /team inject "<message>"      — Inject human guidance
+ *   /team stop                    — Stop team
+ *   /team resume <id>             — Resume previous session
+ *   /team list                    — List past sessions
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createConnection } from "node:net";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, DynamicBorder } from "@earendil-works/pi-coding-agent";
+import { Container, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import * as P from "./paths.ts";
+import type { TeamSession, TeamState } from "./types.ts";
+
+// Footer is now handled by starship-statusline extension
+
+export default function (pi: ExtensionAPI) {
+  // ── Role detection ───────────────────────────────────────
+  const isAgent = !!process.env.PI_AGENT_NAME;
+  const agentName = process.env.PI_AGENT_NAME || "conductor";
+  const teamSessionId = process.env.PI_TEAM_SESSION;
+  const agentRole = process.env.PI_TEAM_ROLE || "thinker";
+  const teamTopic = process.env.PI_TEAM_TOPIC || "";
+  const whiteboardDir = process.env.PI_TEAM_WHITEBOARD || "";
+
+  // ── AGENT PATH ──────────────────────────────────────────
+  if (isAgent && teamSessionId) {
+    setupAgent(pi, agentName, teamSessionId, agentRole, teamTopic, whiteboardDir);
+    return;
+  }
+
+  // ── CONDUCTOR PATH ──────────────────────────────────────
+  setupConductor(pi);
+}
+
+// ═══════════════════════════════════════════════════════════
+// AGENT MODE
+// ═══════════════════════════════════════════════════════════
+
+function setupAgent(
+  pi: ExtensionAPI,
+  agentName: string,
+  sessionId: string,
+  role: string,
+  topic: string,
+  whiteboardDir: string,
+): void {
+  let inboxPollInterval: ReturnType<typeof setInterval> | null = null;
+  let sessionCtx: ExtensionContext | null = null;
+
+  // ── Socket helper for coordinator communication ─────
+  const sockPath = path.join(whiteboardDir, "write.sock");
+
+  function socketRequest(
+    msg: object,
+    signal?: AbortSignal,
+  ): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const sock = createConnection(sockPath);
+      const timeout = setTimeout(() => {
+        sock.destroy();
+        reject(new Error("coordinator timeout"));
+      }, 5000);
+      if (signal)
+        signal.addEventListener("abort", () => {
+          clearTimeout(timeout);
+          sock.destroy();
+          reject(new Error("aborted"));
+        });
+      sock.write(JSON.stringify(msg) + "\n");
+      let buf = "";
+      sock.on("data", (data: Buffer) => {
+        buf += data.toString();
+        const nl = buf.indexOf("\n");
+        if (nl !== -1) {
+          clearTimeout(timeout);
+          sock.destroy();
+          try {
+            resolve(JSON.parse(buf.slice(0, nl)));
+          } catch (e) {
+            reject(e);
+          }
+        }
+      });
+      sock.on("error", (e: Error) => {
+        clearTimeout(timeout);
+        reject(e);
+      });
+    });
+  }
+
+  function isSessionPath(p: string): boolean {
+    return p.startsWith(whiteboardDir);
+  }
+
+  // ── Inbox delivery (shared by poll timer and socket notify) ─
+  let notifyConnection: ReturnType<typeof createConnection> | null = null;
+  let notifyReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function deliverInbox(source: string = "unknown"): void {
+    if (!sessionCtx) return;
+    try {
+      const ip = P.inboxPath(process.cwd(), sessionId, agentName);
+      if (!fs.existsSync(ip)) return;
+      const all = JSON.parse(fs.readFileSync(ip, "utf-8"));
+      const unread = all.filter((m: any) => !m.read);
+      if (unread.length === 0) return;
+      // Mark as delivered so they aren't re-shown on resume or next cycle
+      for (const m of unread) m.read = true;
+      fs.writeFileSync(ip, JSON.stringify(all, null, 2));
+      const summary = unread.map((m: any) => `[${m.from}]: ${m.text.slice(0, 200)}`).join("\n");
+      pi.sendUserMessage(`📬 ${unread.length} new team message(s) [${source}]:\n${summary}\n\nRead the whiteboard and respond.`, { deliverAs: "followUp" });
+    } catch { /* silent */ }
+  }
+
+  function connectNotifySocket(): void {
+    if (notifyConnection && !notifyConnection.destroyed) return;
+    const sock = createConnection(sockPath);
+    notifyConnection = sock;
+    let buf = "";
+    sock.on("connect", () => {
+      sock.write(JSON.stringify({ op: "subscribe", agent: agentName }) + "\n");
+    });
+    sock.on("data", (data: Buffer) => {
+      buf += data.toString();
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.op === "notify") {
+            deliverInbox("⚡socket");
+          }
+        } catch { /* skip */ }
+      }
+    });
+    sock.on("error", () => {
+      notifyConnection = null;
+      if (!notifyReconnectTimer) {
+        notifyReconnectTimer = setTimeout(() => { notifyReconnectTimer = null; connectNotifySocket(); }, 5000);
+      }
+    });
+    sock.on("close", () => {
+      notifyConnection = null;
+      if (!notifyReconnectTimer) {
+        notifyReconnectTimer = setTimeout(() => { notifyReconnectTimer = null; connectNotifySocket(); }, 5000);
+      }
+    });
+  }
+
+  // ── Agent tools ──────────────────────────────────────
+  pi.registerTool({
+    name: "write_inbox",
+    label: "Write Inbox",
+    description: "Send a coordination message to a teammate. For analysis, write to the whiteboard.",
+    parameters: Type.Object({
+      to: Type.String({ description: "Agent name (Alpha, Beta, Gamma, etc.)" }),
+      text: Type.String({ description: "Message" }),
+    }),
+    async execute(_id, params) {
+      const ip = P.inboxPath(process.cwd(), sessionId, params.to);
+      const dir = path.dirname(ip);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      let msgs: any[] = [];
+      if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
+      msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
+      fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+      // Notify target agent via socket push (fire-and-forget)
+      socketRequest({ op: "notify", agent: params.to, type: "inbox" }).catch(() => {});
+      // Mark sender's own inbox as read — canonical acknowledgment
+      try {
+        const myIp = P.inboxPath(process.cwd(), sessionId, agentName);
+        if (fs.existsSync(myIp)) {
+          const myMsgs = JSON.parse(fs.readFileSync(myIp, "utf-8"));
+          let changed = false;
+          for (const m of myMsgs) { if (!m.read) { m.read = true; changed = true; } }
+          if (changed) fs.writeFileSync(myIp, JSON.stringify(myMsgs, null, 2));
+        }
+      } catch { /* best-effort */ }
+      return { content: [{ type: "text", text: `Sent to ${params.to}.` }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "read_inbox",
+    label: "Read Inbox",
+    description: "Check your inbox for messages from teammates.",
+    parameters: Type.Object({
+      mark_read: Type.Optional(Type.Boolean({ description: "Mark as read", default: true })),
+    }),
+    async execute(_id, params) {
+      const ip = P.inboxPath(process.cwd(), sessionId, agentName);
+      if (!fs.existsSync(ip)) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
+      let msgs: any[] = [];
+      try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {}
+      const unread = msgs.filter((m: any) => !m.read);
+      if (params.mark_read !== false) {
+        for (const m of msgs) m.read = true;
+        fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+      }
+      if (msgs.length === 0) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
+      const text = msgs.map((m: any, i: number) =>
+        `${i + 1}. [${m.read ? "✓" : "●"}] ${m.from}: ${m.text.slice(0, 300)}`
+      ).join("\n\n");
+      return { content: [{ type: "text", text: `📬 ${msgs.length} msg, ${unread.length} unread:\n\n${text}` }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "broadcast_message",
+    label: "Broadcast",
+    description: "Send a message to all other teammates.",
+    parameters: Type.Object({ text: Type.String({ description: "Message" }) }),
+    async execute(_id, params) {
+      const cfgPath = P.configPath(process.cwd(), sessionId);
+      if (!fs.existsSync(cfgPath)) return { content: [{ type: "text", text: "Config not found." }], details: {} };
+      const config = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+      let sent = 0;
+      for (const agent of config.agents || []) {
+        if (agent.name === agentName) continue;
+        const ip = P.inboxPath(process.cwd(), sessionId, agent.name);
+        if (!fs.existsSync(path.dirname(ip))) fs.mkdirSync(path.dirname(ip), { recursive: true });
+        let msgs: any[] = [];
+        if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
+        msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
+        fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+        sent++;
+      }
+      return { content: [{ type: "text", text: `Broadcast to ${sent} teammate(s).` }], details: {} };
+    },
+  });
+
+  // ── Whiteboard write tool (routes through coordinator) ─
+  pi.registerTool({
+    name: "team_whiteboard_write",
+    label: "Whiteboard Write",
+    description:
+      "Write to a specific section of the team whiteboard. Use for status updates, topic listings, open questions, decisions, votes, and contributions. NEVER use the built-in write or edit tools for whiteboard.md.",
+    parameters: Type.Object({
+      section: Type.Union([
+        Type.Literal("status"),
+        Type.Literal("topics"),
+        Type.Literal("open-questions"),
+        Type.Literal("decisions"),
+        Type.Literal("contributions"),
+        Type.Literal("vote"),
+      ]),
+      content: Type.String({
+        description: "Content to insert into the section",
+      }),
+    }),
+    async execute(_id: string, params: any, signal?: AbortSignal) {
+      try {
+        await socketRequest(
+          {
+            op: "whiteboard_write",
+            section: params.section,
+            content: params.content,
+          },
+          signal,
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Written to whiteboard section: ${params.section}`,
+            },
+          ],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Write failed: ${e.message}. Retry.`,
+            },
+          ],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "team_topic_write",
+    label: "Topic Write",
+    description:
+      "Write a new discussion topic file or update an existing one in topics/. Use for all substantive contributions. NEVER use the built-in write or edit tools for files under topics/.",
+    parameters: Type.Object({
+      path: Type.String({
+        description:
+          "Relative path within topics/ (e.g., '007-analysis.md')",
+      }),
+      content: Type.String({
+        description: "Full markdown content of the topic file",
+      }),
+    }),
+    async execute(_id: string, params: any, signal?: AbortSignal) {
+      try {
+        await socketRequest(
+          {
+            op: "topic_write",
+            path: `topics/${params.path}`,
+            content: params.content,
+          },
+          signal,
+        );
+        return {
+          content: [{ type: "text", text: `Written: ${params.path}` }],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Write failed: ${e.message}`,
+            },
+          ],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "team_vote",
+    label: "Team Vote",
+    description: "Cast a structured vote on the current round's convergence.",
+    parameters: Type.Object({
+      vote: Type.Union([
+        Type.Literal("converged"),
+        Type.Literal("needs_discussion"),
+      ]),
+      reason: Type.String({ description: "Reason for the vote" }),
+    }),
+    async execute(_id, params, signal) {
+      try {
+        await socketRequest({
+          op: "vote",
+          agent: agentName,
+          vote: params.vote,
+          reason: params.reason,
+        }, signal);
+        return {
+          content: [{ type: "text", text: `Vote cast: ${params.vote}` }],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [{ type: "text", text: `Vote failed: ${e.message}. Retry.` }],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "team_silent",
+    label: "Team Silent",
+    description: "Signal that you have no further contributions. Silences future nudges for this agent until new team messages arrive.",
+    parameters: Type.Object({}),
+    async execute(_id, _params) {
+      // No socket communication needed — just appearing as a tool call
+      // in the conversation is enough to satisfy the nudge scanner.
+      return {
+        content: [{ type: "text", text: "Acknowledged. You will not be nudged until new team messages arrive." }],
+        details: {},
+      };
+    },
+  });
+
+  // ── Tool interceptor whitelist ───────────────────────────
+  //     Session paths: block write/edit, route through team tools.
+  //     Project paths: default-deny for non-implementers, bash whitelist.
+
+  /** Read cached config (only re-reads on file change). */
+  let _cachedConfig: any = null;
+  let _cachedConfigMtime = 0;
+  function readConfig(): any {
+    try {
+      const configPath = path.join(whiteboardDir, "config.json");
+      if (!fs.existsSync(configPath)) return null;
+      const stat = fs.statSync(configPath);
+      if (stat.mtimeMs === _cachedConfigMtime && _cachedConfig) return _cachedConfig;
+      _cachedConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+      _cachedConfigMtime = stat.mtimeMs;
+      return _cachedConfig;
+    } catch { return null; }
+  }
+
+  function isImplementer(): boolean {
+    const config = readConfig();
+    if (!config) return false;
+    return config.state === "executing" && config.designatedImplementer === agentName;
+  }
+
+  // ── Bash whitelist ────────────────────────────────────
+  const ALLOWED_COMMANDS = new Set([
+    "ls", "cat", "head", "tail", "wc", "sort", "uniq", "file", "stat", "tree",
+    "du", "df", "rg", "grep", "fd", "find", "echo", "printf",
+    "which", "whereis", "type", "command", "dirname", "basename", "realpath", "readlink",
+    "date", "env", "printenv", "pwd", "whoami", "uname", "hostname",
+    "cut", "tr", "column", "paste", "join", "comm", "diff", "cmp",
+    "true", "false", "test", "[", "git",
+  ]);
+
+  const ALWAYS_BLOCKED = new Set([
+    "python", "python3", "node", "ruby", "perl", "php", "sh", "bash", "zsh", "dash",
+    "pip", "pip3", "npm", "npx", "yarn", "pnpm", "bun", "cargo", "go", "gem", "cpan", "composer",
+    "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "chown", "chgrp", "ln",
+    "vi", "vim", "nvim", "nano", "emacs", "code", "sed", "awk", "tee", "dd",
+    "curl", "wget", "nc", "telnet", "ssh", "scp", "rsync",
+    "make", "cmake", "ninja", "meson", "gcc", "g++", "clang", "rustc", "xargs",
+  ]);
+
+  const GIT_READONLY = new Set([
+    "log", "diff", "show", "status", "blame", "branch", "tag", "stash", "remote",
+  ]);
+
+  const REDIRECT_CHARS = [">", ">>", "<<", "<>", ">&", "|<"];
+  const COMMAND_SEPARATORS = ["&&", "||", "|", ";", "&"];
+
+  function checkBashWhitelist(cmd: string): { allowed: boolean; reason?: string } {
+    // Scan for redirects
+    for (const rc of REDIRECT_CHARS) {
+      if (cmd.includes(rc)) {
+        return { allowed: false, reason: `Redirect operator "${rc}" is blocked for non-implementers.` };
+      }
+    }
+
+    // Split on command separators to isolate each segment
+    const segments = splitCommands(cmd);
+    for (const seg of segments) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      const firstWord = extractFirstWord(trimmed);
+      if (!firstWord) continue;
+
+      // Always-blocked check
+      if (ALWAYS_BLOCKED.has(firstWord)) {
+        return { allowed: false, reason: `Command "${firstWord}" is blocked for non-implementers.` };
+      }
+
+      // Allowed check
+      if (!ALLOWED_COMMANDS.has(firstWord)) {
+        return { allowed: false, reason: `Command "${firstWord}" is not on the allowlist for non-implementers.` };
+      }
+
+      // Special checks for specific commands
+      if (firstWord === "git") {
+        const subcmd = extractFirstWord(trimmed.slice(firstWord.length).trim());
+        if (subcmd && !GIT_READONLY.has(subcmd)) {
+          return { allowed: false, reason: `Git subcommand "${subcmd}" is not read-only. Allowed: ${[...GIT_READONLY].join(", ")}.` };
+        }
+      }
+      if (firstWord === "fd" && /\s-[a-zA-Z]*[xX]/.test(" " + trimmed)) {
+        return { allowed: false, reason: "fd with -x/-X (execute) is blocked for non-implementers." };
+      }
+      if (firstWord === "find" && /\s-(?:exec|execdir|ok)\b/.test(" " + trimmed)) {
+        return { allowed: false, reason: "find with -exec/-execdir/-ok is blocked for non-implementers." };
+      }
+      if (firstWord === "diff" && /\s--output\b/.test(" " + trimmed)) {
+        return { allowed: false, reason: "diff with --output is blocked for non-implementers." };
+      }
+      if ((firstWord === "sed" || firstWord === "awk") && /\s-i\b/.test(" " + trimmed)) {
+        return { allowed: false, reason: `${firstWord} -i (in-place) is blocked for non-implementers.` };
+      }
+      if (/\s--in-place\b/.test(" " + trimmed) || /\s--replace\b/.test(" " + trimmed)) {
+        return { allowed: false, reason: "Dangerous flags (--in-place, --replace) detected." };
+      }
+    }
+    return { allowed: true };
+  }
+
+  /** Split a command string on separators, respecting single and double quotes. */
+  function splitCommands(cmd: string): string[] {
+    const segments: string[] = [];
+    let current = "";
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < cmd.length; i++) {
+      const ch = cmd[i];
+      if (inSingle) {
+        current += ch;
+        if (ch === "'") inSingle = false;
+      } else if (inDouble) {
+        current += ch;
+        if (ch === '"') inDouble = false;
+      } else if (ch === "'" && (i === 0 || cmd[i - 1] !== "\\")) {
+        inSingle = true;
+        current += ch;
+      } else if (ch === '"' && (i === 0 || cmd[i - 1] !== "\\")) {
+        inDouble = true;
+        current += ch;
+      } else {
+        let foundSep = false;
+        for (const sep of COMMAND_SEPARATORS) {
+          if (cmd.slice(i, i + sep.length) === sep) {
+            segments.push(current);
+            current = "";
+            i += sep.length - 1;
+            foundSep = true;
+            break;
+          }
+        }
+        if (!foundSep) current += ch;
+      }
+    }
+    if (current) segments.push(current);
+    return segments;
+  }
+
+  /** Extract the first word from a command segment (handles command -v, which, etc.). */
+  function extractFirstWord(seg: string): string {
+    const trimmed = seg.trim();
+    const parts = trimmed.split(/\s+/);
+    // Discovery commands: the real command is the first word, not its argument
+    if ((parts[0] === "command" || parts[0] === "which" || parts[0] === "whereis" || parts[0] === "type") && parts.length > 1) {
+      return parts[0];
+    }
+    return parts[0] || "";
+  }
+
+  pi.on("tool_call", async (event: any, _ctx: any) => {
+    const targetPath = event.input?.path || "";
+
+    // ── write / edit ────────────────────────────────────
+    if (event.toolName === "write" || event.toolName === "edit") {
+      // Session path: block — use team tools instead
+      if (isSessionPath(targetPath)) {
+        if (path.basename(targetPath).startsWith("summary")) return;
+        return {
+          block: true,
+          reason: `Use team_whiteboard_write (whiteboard.md) or team_topic_write (topics/) instead of ${event.toolName}. These ensure serialized, race-free writes.`,
+        };
+      }
+      // Project path: only implementer can write
+      if (!isImplementer()) {
+        const config = readConfig();
+        if (config?.state === "executing") {
+          return {
+            block: true,
+            reason: `Only ${config.designatedImplementer} can edit project files during execution. Use team_whiteboard_write or team_topic_write for discussion.`,
+          };
+        } else {
+          return {
+            block: true,
+            reason: `Project file edits require consensus and \`/team execute <agent>\` authorization. Use team_whiteboard_write or team_topic_write for discussion.`,
+          };
+        }
+      }
+      return;
+    }
+
+    // ── bash ────────────────────────────────────────────
+    if (event.toolName === "bash") {
+      // Session path: block bash writes
+      if (isSessionPath(targetPath)) {
+        return {
+          block: true,
+          reason: "Do not use bash to write session files. Use team_whiteboard_write or team_topic_write.",
+        };
+      }
+      // Project path: whitelist for non-implementers
+      if (!isImplementer()) {
+        const cmd = event.input?.command || "";
+        const result = checkBashWhitelist(cmd);
+        if (!result.allowed) {
+          return { block: true, reason: result.reason! };
+        }
+      }
+    }
+  });
+
+  // ── Lifecycle ────────────────────────────────────────
+  pi.on("session_start", (_event, ctx) => {
+    sessionCtx = ctx;
+    ctx.ui.setStatus("teammode", ctx.ui.theme.fg("accent", `[${agentName} · ${role}]`));
+    try { if ((ctx.ui as any).setTitle) (ctx.ui as any).setTitle(`${sessionId}: ${agentName}`); } catch {}
+
+    // Set steering/followup to "all" so stacked inbox messages deliver at once
+    try {
+      const settingsPath = path.join(process.cwd(), ".pi", "settings.json");
+      let settings: any = {};
+      if (fs.existsSync(settingsPath)) {
+        try { settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8")); } catch {}
+      }
+      settings.followUpMode = "all";
+      settings.steeringMode = "all";
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
+    } catch {}
+
+    // Persistent socket for push notifications (inbox delivery)
+    connectNotifySocket();
+  });
+
+  const NUDGE_MESSAGE = `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. If you believe the team has reached consensus, use team_vote to cast your vote. If you have nothing to add, use team_silent to stop nudges.`;
+
+  let firstTurn = true;
+  pi.on("before_agent_start", async (_event) => {
+    // Deliver pending inbox messages at turn start (safety net)
+    deliverInbox("turn");
+
+    if (!firstTurn) return;
+    firstTurn = false;
+    return {
+      systemPrompt: _event.systemPrompt +
+        `\n\n## Team Mode\nYou are **${agentName}** (${role}) in a team.\nTopic: **${topic}**\nWhiteboard: \`${whiteboardDir}/whiteboard.md\`\n\n` +
+        `1. Read whiteboard first.\n2. Use team_whiteboard_write and team_topic_write for ALL session file writes.\n` +
+        `3. NEVER use write/edit tools or bash echo/cat to session files.\n` +
+        `4. Cross-link with [[wikilinks]].\n` +
+        `5. Vote with the team_vote tool (converged or needs_discussion).\n` +
+        `6. Propose spawns: [[PROPOSE: SPAWN <role> "<reason>"]]\n` +
+        `7. Use write_inbox/read_inbox/broadcast_message for coordination.\n` +
+        `8. Be critical — surface agreement is failure. Go deeper.`,
+    };
+  });
+
+  // ── Nudge via agent_settled ──────────────────────────
+  //     After the agent settles, scan the conversation to decide whether
+  //     to nudge the agent for failing to respond to team messages.
+  const TEAM_TOOL_NAMES = new Set([
+    "write_inbox", "broadcast_message", "team_whiteboard_write",
+    "team_topic_write", "team_vote", "team_silent",
+  ]);
+
+  pi.on("agent_settled", async (_event, ctx) => {
+    // Read current session state
+    const config = readConfig();
+    if (!config) return;
+    // State gate: only nudge in forming or active
+    if (config.state !== "forming" && config.state !== "active") return;
+
+    const needNudge = scanConversation(ctx);
+    if (needNudge) {
+      pi.sendUserMessage(NUDGE_MESSAGE, { deliverAs: "followUp" });
+    }
+  });
+
+  /** Scan conversation from most recent to oldest to decide if a nudge is needed. */
+  function scanConversation(ctx: any): boolean {
+    try {
+      const sm = ctx.sessionManager;
+      if (!sm || typeof sm.getEntries !== "function") return false;
+      const entries: any[] = sm.getEntries();
+      if (!Array.isArray(entries)) return false;
+
+      // 1. Find the most recent trigger (📬 inbox or ⚙️ nudge)
+      let triggerIndex = -1;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry.type !== "message") continue;
+        const msg = entry.message;
+        if (!msg || msg.role !== "user") continue;
+        const content = extractTextContent(msg.content);
+        if (content.startsWith("📬") || content.startsWith("⚙️ [NUDGE]")) {
+          triggerIndex = i;
+          break;
+        }
+      }
+      if (triggerIndex === -1) return false; // No trigger found
+
+      // 2. Check entries AFTER the trigger for team-tool usage
+      let hasAssistantAfter = false;
+      for (let i = triggerIndex + 1; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry.type !== "message") continue;
+        const msg = entry.message;
+        if (!msg || msg.role !== "assistant") continue;
+        hasAssistantAfter = true;
+        if (entryHasTeamToolCall(msg)) {
+          return false; // Agent used a team tool — resolved
+        }
+      }
+
+      // 3. No assistant message after trigger — agent hasn't had a chance yet
+      if (!hasAssistantAfter) return false;
+
+      // 4. Assistant message exists but no team tools → nudge
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Extract plain text from content that may be a string or array of blocks. */
+  function extractTextContent(content: any): string {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((b: any) => b.type === "text")
+        .map((b: any) => b.text || "")
+        .join("");
+    }
+    return "";
+  }
+
+  /** Check if an assistant message contains a team-tool usage. Matches by tool name regardless of block type. */
+  function entryHasTeamToolCall(msg: any): boolean {
+    const content = msg.content;
+    if (!content) return false;
+    const blocks = Array.isArray(content) ? content : [content];
+    return blocks.some((b: any) => {
+      // Match by tool name — block type strings vary across pi versions ("ToolCall", "tool_call", "tool_use", etc.)
+      const toolName = b.toolName || b.name || b.tool || "";
+      return TEAM_TOOL_NAMES.has(toolName);
+    });
+  }
+
+  pi.on("session_shutdown", () => {
+    if (inboxPollInterval) { clearInterval(inboxPollInterval); inboxPollInterval = null; }
+    if (notifyReconnectTimer) { clearTimeout(notifyReconnectTimer); notifyReconnectTimer = null; }
+    if (notifyConnection && !notifyConnection.destroyed) {
+      try { notifyConnection.destroy(); } catch { /* ignore */ }
+    }
+    notifyConnection = null;
+  });
+}
+
+// ═══════════════════════════════════════════════════════════
+// CONDUCTOR MODE
+// ═══════════════════════════════════════════════════════════
+
+function setupConductor(pi: ExtensionAPI): void {
+  pi.registerCommand("team", {
+    description: "Team mode: start, status, inject, execute, release, stop, resume, list",
+    handler: async (args, ctx) => {
+      if (!args?.trim()) {
+        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | release | stop | resume <id> | list", "info");
+        return;
+      }
+
+      const parts = parseArgs(args);
+      const sub = parts[0]?.toLowerCase();
+
+      switch (sub) {
+        case "start": {
+          if (parts.length < 3) {
+            ctx.ui.notify('Usage: /team start <N> "<topic>"', "error");
+            return;
+          }
+          const count = parseInt(parts[1], 10);
+          if (isNaN(count) || count < 1 || count > 10) {
+            ctx.ui.notify("Count: 1–10.", "error");
+            return;
+          }
+          const topic = parts.slice(2).join(" ");
+          if (!process.env.TMUX) {
+            ctx.ui.notify("Requires tmux. Run `tmux` first.", "error");
+            return;
+          }
+          ctx.ui.notify(`Starting team of ${count}...`, "info");
+
+          // Dynamic import to avoid load-time dependency issues
+          try {
+            const { createTeam } = await import("./team-manager.ts");
+            const { session, port } = await createTeam(ctx, topic, count);
+            ctx.ui.notify(
+              `Team ${session.id} started!\nAgents: ${session.agents.map((a: any) => `${a.name}(${a.role})`).join(", ")}\n🌐 Dashboard: http://0.0.0.0:${port}\nWhiteboard: ${session.whiteboardDir}`,
+              "info",
+            );
+            updateFooter(pi, ctx);
+          } catch (err: any) {
+            ctx.ui.notify(`Error starting team: ${err.message}`, "error");
+            console.error("TeamMode start error:", err);
+          }
+          return;
+        }
+
+        case "status": {
+          const { listSessions, getTeamStatusText, readConsensusFile } = await import("./team-manager.ts");
+          const sessions = listSessions();
+          if (sessions.length === 0) { ctx.ui.notify("No active team.", "info"); return; }
+          const session = sessions[0];
+          const consensus = readConsensusFile(session);
+          const converged = consensus.votes.filter((v: any) => v.type === "converged").length;
+          const topicsDir = P.topicsDir(ctx.cwd, session.id);
+          const topicCount = fs.existsSync(topicsDir)
+            ? fs.readdirSync(topicsDir).filter((f: string) => f.endsWith(".md")).length
+            : 0;
+
+          // Check for summary
+          let summaryPreview = "";
+          const summaryFile = path.join(P.sessionDir(ctx.cwd, session.id), "summary.md");
+          if (fs.existsSync(summaryFile)) {
+            summaryPreview = fs.readFileSync(summaryFile, "utf-8").slice(0, 600);
+          }
+
+          await ctx.ui.custom((_tui: any, theme: any, _kb: any, done: any) => {
+            const c = new Container();
+            c.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+            c.addChild(new Text(theme.fg("accent", theme.bold(" Team Status ")), 1, 0));
+            for (const line of [
+              `Topic: ${session.topic}`, `Status: ${session.state}`,
+              `Agents: ${session.agents.map((a: any) => `${a.name} (${a.role})`).join(", ")}`,
+              `Topics: ${topicCount}`, `Votes: ${consensus.votes.length} (${converged} converged)`,
+              `Whiteboard: ${session.whiteboardDir}`,
+            ]) c.addChild(new Text(theme.fg("muted", line), 1, 0));
+            c.addChild(new Text("", 1, 0));
+            c.addChild(new Text(theme.fg("dim", "Esc to close"), 1, 0));
+            c.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+            if (summaryPreview) {
+              c.addChild(new Text(theme.fg("accent", theme.bold(" Summary ")), 1, 0));
+              // Truncate each line to avoid overflow
+              for (const line of summaryPreview.split("\n").slice(0, 12)) {
+                c.addChild(new Text(theme.fg("muted", line.slice(0, 80)), 1, 0));
+              }
+              c.addChild(new Text(theme.fg("dim", `Full: ${summaryFile}`), 1, 0));
+            }
+            setTimeout(() => done(undefined), 8000);
+            return { render: (w: number) => c.render(w), invalidate: () => c.invalidate(), handleInput: () => done(undefined) };
+          });
+          return;
+        }
+
+        case "inject": {
+          const msg = parts.slice(1).join(" ");
+          if (!msg) { ctx.ui.notify('Usage: /team inject "<message>"', "error"); return; }
+          const { listSessions, injectHumanMessage } = await import("./team-manager.ts");
+          const sessions = listSessions();
+          if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
+          await injectHumanMessage(sessions[0], msg);
+          ctx.ui.notify("Injected.", "info");
+          return;
+        }
+
+        case "stop": {
+          const { listSessions, stopTeam } = await import("./team-manager.ts");
+          const sessions = listSessions();
+          if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
+          ctx.ui.notify("Stopping...", "info");
+          await stopTeam(sessions[0]);
+          ctx.ui.notify("Team stopped.", "info");
+          updateFooter(pi, ctx);
+          return;
+        }
+
+        case "resume": {
+          const teamDir = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions");
+          const sessions: { id: string; topic: string; state: string; agents: number }[] = [];
+          if (fs.existsSync(teamDir)) {
+            for (const entry of fs.readdirSync(teamDir, { withFileTypes: true })) {
+              if (!entry.isDirectory()) continue;
+              const cfg = path.join(teamDir, entry.name, "config.json");
+              if (fs.existsSync(cfg)) {
+                try {
+                  const config = JSON.parse(fs.readFileSync(cfg, "utf-8"));
+                  sessions.push({
+                    id: entry.name,
+                    topic: config.topic,
+                    state: config.state,
+                    agents: config.agents?.length ?? 0,
+                  });
+                } catch {}
+              }
+            }
+          }
+          if (sessions.length === 0) { ctx.ui.notify("No past sessions.", "info"); return; }
+          // Sort newest first (session IDs are base36 timestamps)
+          sessions.sort((a, b) => b.id.localeCompare(a.id));
+
+          let sid = parts[1];
+          if (!sid) {
+            // Show selector if no session ID given
+            sid = await ctx.ui.select(
+              "Resume team session:",
+              sessions.map((s) => `${s.id}  [${s.state}]  ${s.agents} agents  —  ${s.topic.slice(0, 80)}`),
+            );
+            if (!sid) return; // user cancelled
+            sid = sid.split(/\s+/)[0]; // extract just the session ID
+          }
+
+          const { resumeSession } = await import("./team-manager.ts");
+          const result = await resumeSession(sid, ctx);
+          if (!result) { ctx.ui.notify(`Cannot resume ${sid}.`, "error"); return; }
+          const { session, port } = result;
+          ctx.ui.notify(`Resumed! ${session.agents.length} agents. 🌐 Dashboard: http://0.0.0.0:${port}`, "info");
+          updateFooter(pi, ctx);
+          return;
+        }
+
+        case "list": {
+          const teamDir = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions");
+          const items: { id: string; topic: string; state: string }[] = [];
+          if (fs.existsSync(teamDir)) {
+            for (const entry of fs.readdirSync(teamDir, { withFileTypes: true })) {
+              if (!entry.isDirectory()) continue;
+              const cfg = path.join(teamDir, entry.name, "config.json");
+              if (fs.existsSync(cfg)) {
+                try {
+                  const config = JSON.parse(fs.readFileSync(cfg, "utf-8"));
+                  items.push({ id: entry.name, topic: config.topic, state: config.state });
+                } catch {}
+              }
+            }
+          }
+          if (items.length === 0) { ctx.ui.notify("No past sessions.", "info"); return; }
+          // Sort newest first (session IDs are base36 timestamps)
+          items.sort((a, b) => b.id.localeCompare(a.id));
+          await ctx.ui.custom((_tui: any, theme: any, _kb: any, done: any) => {
+            const c = new Container();
+            c.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+            c.addChild(new Text(theme.fg("accent", theme.bold(" Past Sessions ")), 1, 0));
+            for (const item of items) {
+              c.addChild(new Text(`${theme.fg("accent", item.id)} · ${item.state} — ${theme.fg("muted", item.topic.slice(0, 60))}`, 1, 0));
+            }
+            c.addChild(new Text("", 1, 0));
+            c.addChild(new Text(theme.fg("dim", "/team resume <id> · Esc to close"), 1, 0));
+            c.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+            return { render: (w: number) => c.render(w), invalidate: () => c.invalidate(), handleInput: () => done(undefined) };
+          });
+          return;
+        }
+
+        case "execute": {
+          if (parts.length < 2) {
+            ctx.ui.notify('Usage: /team execute <agentName>', "error");
+            return;
+          }
+          const agentName = parts[1];
+          const { listSessions, setDesignatedImplementer } = await import("./team-manager.ts");
+          const sessions = listSessions();
+          if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
+          const session = sessions[0];
+          if (session.state !== "active" && session.state !== "converged" && session.state !== "summarizing" && session.state !== "verifying") {
+            ctx.ui.notify(`Cannot execute in state "${session.state}". Need active, converged, summarizing, or verifying.`, "error");
+            return;
+          }
+          const agent = session.agents.find((a: any) => a.name === agentName);
+          if (!agent) {
+            ctx.ui.notify(`Agent "${agentName}" not found.`, "error");
+            return;
+          }
+          setDesignatedImplementer(session, agentName);
+          ctx.ui.notify(`🎯 ${agentName} is now the designated implementer`, "info");
+          updateFooter(pi, ctx);
+          return;
+        }
+
+        case "release": {
+          const { listSessions, clearDesignatedImplementer } = await import("./team-manager.ts");
+          const sessions = listSessions();
+          if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
+          const relSession = sessions[0];
+          clearDesignatedImplementer(relSession);
+          updateFooter(pi, ctx);
+          return;
+        }
+
+        default:
+          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, release", "error");
+      }
+    },
+  });
+
+  // ── Footer widget ─────────────────────────────────────
+  // Lazy-init conductor API ref (avoid top-level await)
+  let conductorApiSet = false;
+  async function ensureConductorApi() {
+    if (!conductorApiSet) {
+      const { setConductorApi } = await import("./team-manager.ts");
+      setConductorApi(pi);
+      conductorApiSet = true;
+    }
+  }
+  ensureConductorApi(); // fire-and-forget
+
+  pi.on("session_start", async (_event, ctx) => {
+    updateFooter(pi, ctx);
+    const { setConductorCtx } = await import("./team-manager.ts");
+    setConductorCtx(ctx);
+  });
+
+  pi.registerShortcut("ctrl+alt+t", {
+    description: "Team status",
+    handler: async (ctx) => {
+      const { listSessions } = await import("./team-manager.ts");
+      const sessions = listSessions();
+      if (sessions.length === 0) { ctx.ui.notify("No active team.", "info"); return; }
+      // Use status handler — invoke status case manually
+      const handler = pi as any;
+    },
+  });
+}
+
+// ── Helpers ─────────────────────────────────────────────────
+
+function updateFooter(pi: ExtensionAPI, ctx: ExtensionContext): void {
+  // Lazy check — just read config files, don't import team-manager
+  const teamDir = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions");
+  if (!fs.existsSync(teamDir)) { ctx.ui.setStatus("teammode", undefined); return; }
+  for (const entry of fs.readdirSync(teamDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const cfg = path.join(teamDir, entry.name, "config.json");
+    if (fs.existsSync(cfg)) {
+      try {
+        const config = JSON.parse(fs.readFileSync(cfg, "utf-8"));
+        if (config.state !== "forming" && config.state !== "complete" && config.state !== "stopped") {
+          // Verify at least one agent pane is still alive (defend against stale configs)
+          if (isSessionAlive(teamDir, entry.name, config)) {
+            ctx.ui.setStatus("teammode", ctx.ui.theme.fg("accent", `👥 ${config.agents?.length || "?"} agents · ${config.state}`));
+            return;
+          }
+          // Stale session — mark as stopped so we don't check again
+          try {
+            config.state = "stopped";
+            fs.writeFileSync(cfg, JSON.stringify(config, null, 2));
+          } catch { /* best effort */ }
+        }
+      } catch {}
+    }
+  }
+  ctx.ui.setStatus("teammode", undefined);
+}
+
+/** Check if at least one agent tmux pane for the session is still alive. */
+function isSessionAlive(teamDir: string, sessionId: string, config: any): boolean {
+  if (!config.agents || !Array.isArray(config.agents)) return false;
+  const sessionDir = path.join(teamDir, sessionId);
+  for (const agent of config.agents) {
+    const safeName = agent.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const pidFile = path.join(sessionDir, `${safeName}.pid`);
+    try {
+      const content = fs.readFileSync(pidFile, "utf-8");
+      const match = content.match(/pane:(.+)/);
+      if (match) {
+        const result = spawnSync("tmux", ["display-message", "-p", "-t", match[1], "#{pane_id}"], {
+          encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+        });
+        if (result.status === 0 && result.stdout.trim()) {
+          return true; // at least one agent pane is alive
+        }
+      }
+    } catch { /* pane not alive, check next */ }
+  }
+  return false;
+}
+
+function parseArgs(input: string): string[] {
+  const result: string[] = [];
+  let current = "", inQuote = false, quoteChar = "";
+  for (const ch of input) {
+    if (inQuote) {
+      if (ch === "\\" && result.length >= 0) current += ch;
+      else if (ch === quoteChar) { inQuote = false; quoteChar = ""; }
+      else current += ch;
+    } else if (ch === '"' || ch === "'") { inQuote = true; quoteChar = ch; }
+    else if (ch === " " || ch === "\t") { if (current) { result.push(current); current = ""; } }
+    else current += ch;
+  }
+  if (current) result.push(current);
+  return result;
+}

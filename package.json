@@ -1,0 +1,9 @@
+{
+  "name": "pi-teammode",
+  "type": "module",
+  "description": "Collaborative multi-agent discussion network for Pi — peer-to-peer debate with shared whiteboard",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./"]
+  }
+}
