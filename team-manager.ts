@@ -1116,6 +1116,19 @@ export async function resumeSession(
   setTeamState(session, restoreState);
   updateWhiteboardStatus(session, "Resumed");
 
+  // Mark all existing inbox messages as read on resume (Bug #7)
+  for (const agent of session.agents) {
+    try {
+      const ip = P.inboxPath(process.cwd(), session.id, agent.name);
+      if (fs.existsSync(ip)) {
+        const msgs = JSON.parse(fs.readFileSync(ip, "utf-8"));
+        let changed = false;
+        for (const m of msgs) { if (!m.read) { m.read = true; changed = true; } }
+        if (changed) fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+      }
+    } catch { /* ignore */ }
+  }
+
   sessions.set(sessionId, session);
   startWatcher(session, ctx);
   startWriteServer(session); // restart socket server for resumed session
