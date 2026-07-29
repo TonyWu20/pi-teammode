@@ -377,11 +377,17 @@ function setupAgent(
   pi.registerTool({
     name: "team_silent",
     label: "Team Silent",
-    description: "Signal that you have no further contributions. Silences future nudges for this agent until new team messages arrive.",
+    description: "Signal that you have no further contributions. Only available in waiting states (converged, summarizing, executing, complete). Blocked in active and verifying states.",
     parameters: Type.Object({}),
     async execute(_id, _params) {
-      // No socket communication needed — just appearing as a tool call
-      // in the conversation is enough to satisfy the nudge scanner.
+      const cfg = readConfig();
+      if (cfg && (cfg.state === "active" || cfg.state === "verifying")) {
+        return {
+          content: [{ type: "text", text: `team_silent is not available during "${cfg.state}" state. Use team_vote to cast your vote${cfg.state === "verifying" ? ", or team_summary_write to verify the summary" : ""}.` }],
+          details: {},
+          isError: true,
+        };
+      }
       return {
         content: [{ type: "text", text: "Acknowledged. You will not be nudged until new team messages arrive." }],
         details: {},
@@ -675,7 +681,7 @@ function setupAgent(
     if (state === "verifying") {
       return `⚙️ [NUDGE] You received team messages but haven't verified the summary using team_summary_write. Please use team_summary_write to approve (action: "approved") or request revisions (action: "revision_needed").`;
     }
-    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_write). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. If you believe the team has reached consensus, use team_vote to cast your vote. If you have nothing to add, use team_silent to stop nudges.`;
+    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_write). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. Cast your vote using team_vote (converged or needs_discussion).`;
   }
 
   let firstTurn = true;

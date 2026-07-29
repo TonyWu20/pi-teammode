@@ -37,9 +37,18 @@ function readConsensusFile(session: TeamSession): any {
       const hasConsensus = activeEvents.some((e: any) => e.type === "consensus_reached");
       const displayRound = hasConsensus ? maxRound + 1 : maxRound;
       const displayEvents = events.filter((e: any) => e.round === displayRound);
-      const votes = displayEvents
+      const rawVotes = displayEvents
         .filter((e: any) => e.type === "vote")
         .map((e: any) => ({ agent: e.agent, type: e.vote, reason: e.reason || "", timestamp: e.ts }));
+      // Dedup: keep only latest vote per agent (matching getRoundVotes in team-manager.ts)
+      const latestPerAgent = new Map<string, any>();
+      for (const v of rawVotes) {
+        const existing = latestPerAgent.get(v.agent);
+        if (!existing || v.timestamp > existing.timestamp) {
+          latestPerAgent.set(v.agent, v);
+        }
+      }
+      const votes = [...latestPerAgent.values()];
       return { votes, spawnProposals: [], openQuestions: [], decisions: [] };
     } catch {
       return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
@@ -230,7 +239,7 @@ function buildDashboardData(session: TeamSession): any {
       .filter((f) => f.endsWith(".md"))
       .sort()) {
       const content = readFileContents(session, `topics/${file}`);
-      const titleMatch = content.match(/^#\s+(.+)$/m);
+      const titleMatch = content.match(/^#{1,2}\s+(.+)$/m);
       const authorMatch = content.match(/\*\*Author\*\*:\s*(.+)/);
       const createdMatch = content.match(/\*\*Created\*\*:\s*(.+)/);
       const repliesMatch = content.match(/\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/);
@@ -294,7 +303,7 @@ function buildDashboardData(session: TeamSession): any {
 
       const rawTitle = titleMatch?.[1] || file;
       const rawAuthor = authorMatch?.[1]
-        || ((rawTitle || '').match(/^\[([^\]]+)\]/) || [])[1]
+        || ((rawTitle || '').match(/(?:^|^#{1,2}\s+)\[([^\]]+)\]/) || [])[1]
         || "unknown";
 
       // Content snippet: strip headers and metadata, take first 500 chars

@@ -1398,6 +1398,7 @@ export function notifyAgent(session: TeamSession, agentName: string, type: strin
   if (sock && !sock.destroyed) {
     try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch { /* socket write failed */ }
   }
+}
 
 /**
  * Handle summary_verify socket op (B1).
@@ -1476,6 +1477,10 @@ async function handleWriteOp(
   // Guard: reject writes with undefined/null content before they crash the conductor
   if (content === undefined || content === null) {
     return { ok: false, error: "content is required and must be a string" };
+  }
+  // Inject author metadata for topic files written via team_topic_write
+  if (msg.op === "topic_write" && msg.agent && !content.includes("**Author**:")) {
+    content = `**Author**: ${msg.agent}\n**Created**: ${new Date().toISOString()}\n\n${content}`;
   }
   await writeFileSerialized(target, content);
   if (msg.agent) fileAuthorMap.set(target, msg.agent);
