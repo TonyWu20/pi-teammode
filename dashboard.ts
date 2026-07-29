@@ -68,7 +68,9 @@ function readConsensusFile(session: TeamSession): any {
 function readFileContents(session: TeamSession, relativePath: string): string {
   try {
     return fs.readFileSync(path.join(session.whiteboardDir, relativePath), "utf-8");
-  } catch {
+  } catch (err) {
+    // P1-2: Log file read failures instead of silent empty string
+    console.warn(`teammode: cannot read file:`, err);
     return "";
   }
 }
@@ -211,6 +213,10 @@ function requestHandler(
 
 // ── Dashboard data builder ─────────────────────────────────
 
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 interface TopicData {
   file: string;
   title: string;
@@ -238,10 +244,29 @@ function buildDashboardData(session: TeamSession): any {
       .readdirSync(topicsDir)
       .filter((f) => f.endsWith(".md"))
       .sort()) {
-      const content = readFileContents(session, `topics/${file}`);
+      let content = readFileContents(session, `topics/${file}`);
+      // P0-7: Auto-migrate stale self-referencing Links on disk
+      const topicFilePath = `topics/${file}`;
+      const selfRefRe = new RegExp(`\\*\\*Links\\*\\*: \\[\\[${escapeRegex(topicFilePath)}\\]\\]`);
+      if (selfRefRe.test(content)) {
+        content = content.replace(selfRefRe, "");
+        fs.writeFileSync(path.join(topicsDir, file), content);
+      }
+      // P2-1: Auto-heal topic files missing Author metadata header
+      if (!/^\*\*Author\*\*:/m.test(content)) {
+        const headingMatch = content.match(/^#{1,2}\s*\[([^\]]+)\]/m);
+        if (headingMatch) {
+          const agentName = headingMatch[1];
+          const healed = `**Author**: ${agentName}\n**Created**: ${new Date().toISOString()}\n\n${content}`;
+          fs.writeFileSync(path.join(topicsDir, file), healed);
+          content = healed;
+          console.warn(`teammode: auto-healed missing metadata for ${file}`);
+        }
+      }
       const titleMatch = content.match(/^#{1,2}\s+(.+)$/m);
-      const authorMatch = content.match(/\*\*Author\*\*:\s*(.+)/);
-      const createdMatch = content.match(/\*\*Created\*\*:\s*(.+)/);
+      // P0-6: Anchor to line-start to prevent matching inside code blocks
+      const authorMatch = content.match(/^\*\*Author\*\*:\s*(.+)/m);
+      const createdMatch = content.match(/^\*\*Created\*\*:\s*(.+)/m);
       const repliesMatch = content.match(/\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/);
       let repliesTo: string | null = repliesMatch?.[1] || null;
       if (!repliesTo) {
@@ -270,12 +295,9 @@ function buildDashboardData(session: TeamSession): any {
           const withPrefixAndMd = `topics/${raw}.md`;
           if (topicFileSet.has(withPrefixAndMd)) return withPrefixAndMd;
         }
-        // Case-insensitive partial match (last resort)
-        const lower = raw.toLowerCase();
-        for (const key of topicFileSet) {
-          if (key.toLowerCase().includes(lower)) return key;
-        }
-        return raw; // Return as-is if nothing matches
+        // Case-insensitive partial match (last resort) — P1-3: warn and return null instead of silently matching
+        console.warn(`teammode: normalizeRepliesTo could not resolve "${raw}" — no exact match found`);
+        return null;
       }
       repliesTo = normalizeRepliesTo(repliesTo);
 
@@ -380,9 +402,9 @@ function computeDepths(topics: TopicData[]): void {
   const byFile = new Map<string, TopicData>();
   for (const t of topics) byFile.set(t.file, t);
 
-  // BFS from root topics (no repliesTo or repliesTo not found)
+  // BFS from root topics (no repliesTo, repliesTo not found, or self-reference)
   const roots = topics.filter(
-    (t) => !t.repliesTo || !byFile.has(t.repliesTo),
+    (t) => !t.repliesTo || !byFile.has(t.repliesTo) || t.repliesTo === t.file,
   );
   const visited = new Set<string>();
 
@@ -410,7 +432,13 @@ function computeDepths(topics: TopicData[]): void {
 
   // Any remaining topics (cycles, etc.) get depth 0
   for (const t of topics) {
-    if (!visited.has(t.file)) t.depth = 0;
+    if (!visited.has(t.file)) {
+      // P1-7: Warn about orphan topics not reached by BFS
+      if (t.repliesTo) {
+        console.warn(`teammode: orphan topic ${t.file} — repliesTo "${t.repliesTo}" not found in thread tree`);
+      }
+      t.depth = 0;
+    }
   }
 }
 
@@ -1886,9 +1914,8 @@ function navigateToThread(topic) {
 
 // ── Search ───────────────────────────────────────────────
 
-function escapeRegex(str) {
-  return str.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
-}
+// Injected from server-side escapeRegex.toString()
+var escapeRegex = ${escapeRegex.toString()};
 
 function searchScore(query, topic) {
   if (!query) return Infinity;

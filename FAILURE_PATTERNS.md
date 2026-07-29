@@ -4,6 +4,161 @@ Recurring parse/runtime errors and their root causes. Add new entries at the top
 
 ---
 
+## FP-009: Function inside template literal — invisible to module scope
+
+**Symptom:** `ReferenceError: X is not defined` at a call site, but `function X()` exists later in the
+same file. The function looks like a real module-level declaration — same syntax, indentation, and file.
+
+**Example:**
+- `escapeRegex()` called at line 246 inside `buildDashboardData()` (server-side)
+- `function escapeRegex(str) { ... }` defined at line 1913
+- `ReferenceError: escapeRegex is not defined` at the call site
+- The function at line 1913 was **inside** `` buildHtml() { return `...`; } `` — it was text in a
+  template literal shipped to the browser, not executable server-side code
+
+**Root cause:** A large template literal (e.g., inline HTML page with embedded `<script>` blocks) spans
+hundreds of lines. Functions declared inside it are indistinguishable from module-level declarations to
+a human reader. The template literal's backtick delimiters are far apart, so the boundary is easy to miss.
+The function declaration exists only as text inside a template literal — Node.js never parses it as executable code.
+
+**Fix:**
+1. Move the function (or a duplicate) to module scope, before any call site
+2. If both client and server need it, define it at module scope AND keep the client copy (or reference
+the module version in the template — e.g., `${escapeRegex(someInput)}` for a call, or `${escapeRegex}` to
+stringify the function source for the browser)
+
+**Detection:**
+1. Find all template literals with `` ` `` that span >50 lines — audit functions declared inside them
+2. `rg -n '^\s*function ' dashboard.ts` — cross-reference each function declaration against its position
+relative to template literal boundaries (locate the backtick delimiters: `` return \` `` and `` \`; ``)
+3. If a `ReferenceError` points to a function that "exists" in the file, check whether it lives inside
+`` ` `` delimiters
+
+---
+
+## FP-008: Socket identity collision — agentSockets overwrite causes lost messages
+
+**Symptom:** Agent intermittently stops receiving team push notifications. Requires session stop/resume to fix.
+Occurs when agent spawns sub-agents.
+
+**Example:**
+- Alpha sends a message → Beta never receives it
+- Conductor sees "Beta lost team message pushes" → stops/resumes session → it works again
+- Root cause was a sub-agent's socket overwriting Beta's notify connection
+
+**Root cause:** Sub-agents inherit `PI_AGENT_NAME`. `connectNotifySocket()` subscribes with parent's name.
+Server's `agentSockets.set()` silently overwrites parent's socket entry. All push notifications go to
+sub-agent's (dead) socket.
+
+**Fix:**
+1. Add `PI_IS_SUBAGENT` guard at top of `setupAgent()` — sub-agents never register team tools
+2. Add `console.warn` on socket overwrite: `if (agentSockets.has(msg.agent)) console.warn(...)`
+
+**Detection:** Whiteboard shows "updated by" notifications with garbled author names. Session requires
+frequent stop/resume to restore message delivery.
+
+---
+
+## FP-007: Cross-extension env var inheritance — sub-agents inherit team identity
+
+**Symptom:** A read-only Explore sub-agent writes topics, casts votes, and broadcasts as the parent agent.
+The parent agent may not even know the sub-agent acted.
+
+**Example:**
+- Alpha spawns an Explore sub-agent to audit code
+- Sub-agent inherits `PI_AGENT_NAME=Alpha` and `PI_TEAM_SESSION=...`
+- Sub-agent writes a topic file to the session — whiteboard shows "updated by Alpha"
+- Alpha never reviewed or approved the content
+
+**Root cause:** pi's `Agent` tool spawns sub-agents inheriting all parent env vars. `PI_AGENT_NAME` propagates,
+so the sub-agent's `setupAgent()` registers the full suite of team tools. Cross-extension contract failure:
+teammode and Agent tool were never designed to interact.
+
+**Fix:**
+1. (Defensive) `PI_IS_SUBAGENT` guard in teammode's `setupAgent()`
+2. (pi-core) `Agent` tool should set `PI_IS_SUBAGENT=true` on all spawned sub-agents
+3. (Future) pi-core provides extension env var scope API: extensions declare local vs inheritable vars
+
+**Detection:** Sub-agent output appearing in whiteboard under parent agent's name. Unexplained topic files.
+Parent agent losing push notifications (see FP-008).
+
+---
+
+## FP-006: Read-modify-write without lock — TOCTOU race
+
+**Symptom:** Concurrent writes silently overwrite each other. Second writer's data survives; first writer's
+data is lost. Intermittent, hard to reproduce.
+
+**Example:**
+- Agent B calls `team_summary_write({ action: "approved" })`
+- Agent C calls `team_summary_write({ action: "revision_needed" })` simultaneously
+- Both handlers `readFileSync` the summary file before either writes
+- Both see the same content (no `### Verification: B` heading yet)
+- B's write: adds B's heading
+- C's write: adds C's heading based on STALE read — B's heading is lost
+- `checkVerificationComplete()` only sees C's verdict. B must re-verify.
+
+**Root cause:** `writeFileSerialized()` serializes writes but not the preceding reads. Two concurrent handlers
+read before either writes — second write overwrites first writer's changes.
+
+**Fix:**
+1. For append-only: use `fs.appendFileSync()` — POSIX-atomic for writes ≤ PIPE_BUF (4096 bytes)
+2. For read-modify-write: wrap the entire cycle under a per-file lock or use a transform-callback API
+
+**Detection:** Agents report "I already verified, why am I asked to verify again?" Missing verification
+headings for agents who voted early.
+
+---
+
+## FP-005: Self-referencing metadata breaks tree algorithms
+
+**Symptom:** All topics in a thread show depth 0 in the dashboard. BFS threading appears completely broken.
+
+**Example:**
+- Topic `001-executor-socket-analysis.md` has `**Links**: [[topics/001-executor-socket-analysis.md]]`
+- Dashboard's root filter: `!t.repliesTo || !byFile.has(t.repliesTo)`
+- `repliesTo` is set (not null) AND `byFile` has the file (it's the same file)
+- Topic is NOT classified as root → BFS never visits it → children also unvisited → all depth 0
+
+**Root cause:** Root topic's `**Links**:` points to itself. The BFS root filter doesn't check for
+self-reference, so the topic is treated as a child with an unreachable parent.
+
+**Fix:**
+1. Add `|| t.repliesTo === t.file` to the root filter
+2. Auto-migrate self-referencing Links on disk via SSE refresh
+
+**Detection:** Run the awk brace-depth checker on the dashboard: if all topics show depth 0 and some
+have `repliesTo` set, check for self-references.
+
+---
+
+## FP-004: String matching guards fooled by code blocks
+
+**Symptom:** `**Author**:` metadata missing from topic files. Dashboard shows template literal code as
+the author name. Whiteboard shows garbage "updated by" notifications.
+
+**Example:**
+- Alpha writes a topic about `handleWriteOp()` source code
+- The content includes `` content = `**Author**: ${msg.agent}\n...` `` inside a code block
+- The guard `!content.includes("**Author**:")` sees the text in the code block and returns false
+- Author metadata injection is **silently skipped** — the file has no `**Author**:` header
+- Dashboard parser uses `content.match(/\*\*Author\*\*:\s*(.+)/)` — no `^` anchor
+- Parser finds `**Author**: ${msg.agent}...` in the code block
+- Dashboard displays `${msg.agent}\n**Created**:...` as the author name
+
+**Root cause:** `content.includes("**Author**:")` matches ANYWHERE in the content, including inside code
+blocks. Three downstream unanchored regex parsers also match inside code blocks.
+
+**Fix:**
+1. Replace `includes()` with `/^\*\*Author\*\*:/m.test()` — anchored to line-start
+2. Anchor all 4 parser regexes (author, created, watcher) with `^` + `m` flags
+3. Auto-heal broken metadata files on SSE refresh
+
+**Detection:** Dashboard shows garbled author names (template literal code). Whiteboard "updated by"
+notifications show code fragments.
+
+---
+
 ## FP-003: False deadlock — extension tool invisible in function list
 
 **Symptom:** Agent repeatedly reports a tool is "unavailable" or "not registered" and refuses to use it, creating an infinite nudge loop. Other agents can use the same tool successfully.
@@ -13,14 +168,15 @@ Recurring parse/runtime errors and their root causes. Add new entries at the top
 - But other agent calls it and succeeds
 - Nudge scanner requires the tool → agent can't satisfy → infinite loop
 
-**Root cause:** Extension-registered tools (via `pi.registerTool()`) are callable but do NOT appear in the agent's static function definition block. The agent concludes the tool is unavailable when it simply needs the correct parameters.
+**Root cause:** Extension-registered tools (via `pi.registerTool()`) are callable but do NOT appear in the agent's static function definition block because `promptSnippet` is not set. Pi filters the "Available tools" section to tools with `promptSnippet` defined. Without it, the agent sees the tool as unavailable.
 
 **Fix:**
-1. Always try calling the tool with the documented signature before concluding it's unavailable
-2. Use validation errors as proof the tool exists — they show the tool is registered but parameters are wrong
-3. When adding a new team tool, ensure the nudge message includes the full call signature, not just the name
+1. Add `promptSnippet` to every `pi.registerTool()` call — this makes the tool appear in the system prompt's "Available tools" section
+2. Always try calling the tool with the documented signature before concluding it's unavailable
+3. Use validation errors as proof the tool exists — they show the tool is registered but parameters are wrong
+4. When adding a new team tool, ensure the nudge message includes the full call signature, not just the name
 
-**Detection:** If an agent claims a tool is unavailable, have another agent call it. If it works for one agent, it works for all (same extension code via symlink).
+**Detection:** If an agent claims a tool is unavailable, have another agent call it. If it works for one agent, it works for all (same extension code via symlink). Check if the tool's `registerTool()` call includes `promptSnippet`.
 
 ---
 
