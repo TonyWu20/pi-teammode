@@ -373,6 +373,7 @@ function startWatcher(
         filename.includes("runtime/") ||
         filename.endsWith(".pid") ||
         filename.endsWith(".jsonl") ||
+        filename.endsWith(".sock") ||
         filename === "consensus.json" ||
         filename === "config.json"
       ) return;
@@ -1598,11 +1599,11 @@ function escapeQuotes(s: string): string {
 }
 
 function readFile(session: TeamSession, relativePath: string): string {
+  const absPath = path.join(session.whiteboardDir, relativePath);
   try {
-    return fs.readFileSync(
-      path.join(session.whiteboardDir, relativePath),
-      "utf-8",
-    );
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) return "";
+    return fs.readFileSync(absPath, "utf-8");
   } catch (err) {
     console.warn(`teammode: cannot read file:`, err);
     return "";
