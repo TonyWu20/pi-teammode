@@ -1041,9 +1041,7 @@ function setupConductor(pi: ExtensionAPI): void {
           return;
         }
 
-        case "lock":
-        case "release":
-        case "unlock": {
+        case "lock": {
           const { listSessions, clearDesignatedImplementer } = await import("./team-manager.ts");
           const sessions = listSessions();
           if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
@@ -1054,7 +1052,7 @@ function setupConductor(pi: ExtensionAPI): void {
         }
 
         default:
-          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock, release, unlock", "error");
+          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock", "error");
       }
     },
   });
