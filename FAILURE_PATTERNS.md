@@ -4,6 +4,37 @@ Recurring parse/runtime errors and their root causes. Add new entries at the top
 
 ---
 
+## FP-010: Raw writeFileSync on JSON files — partial reads under concurrency
+
+**Symptom:** `SyntaxError: Unexpected end of JSON input` at `JSON.parse()` on a file that exists
+(passes `fs.existsSync`). Error is intermittent — file is usually valid JSON.
+
+**Example:**
+- `deliverInbox()` reads the inbox JSON, but `JSON.parse` throws "Unexpected end of JSON input"
+- Another agent is simultaneously writing to the same inbox via `write_inbox` or `broadcast_message`
+- `fs.writeFileSync` truncates the file to 0 bytes, then writes content — a concurrent reader between
+truncation and completion sees an empty or partially-written file
+
+**Root cause:** `fs.writeFileSync(file, content)` is NOT atomic. It truncates the file first (O_TRUNC),
+then writes the new content. Any reader that interleaves between truncation and write completion sees a
+corrupt (empty or partial) file. Under concurrent agent inbox operations, this race fires frequently.
+
+**Fix:**
+1. Use `writeFileAtomic()` (write to temp file + rename) — `rename` is atomic on the same filesystem.
+Readers always see either the old complete version or the new complete version, never a half-written file.
+2. Make readers resilient: wrap `JSON.parse` in try/catch, log a warning, and recover gracefully
+(return empty array, skip delivery) instead of crashing the enclosing operation.
+
+**Detection:**
+1. Find all `fs.writeFileSync(...)` on shared JSON files — replace with `writeFileAtomic()`
+2. Look for `JSON.parse` call sites that lack a try/catch around the parse
+3. Stress-test: run 3+ agents simultaneously messaging each other — empty/partial reads trigger quickly
+
+**Note:** This only prevents partial-read corruption. It does NOT prevent lost-update (TOCTOU) races
+where two writers read the same old version and one's write overwrites the other. That is FP-006.
+
+---
+
 ## FP-009: Function inside template literal — invisible to module scope
 
 **Symptom:** `ReferenceError: X is not defined` at a call site, but `function X()` exists later in the

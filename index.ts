@@ -22,6 +22,7 @@ import { CONFIG_DIR_NAME, DynamicBorder } from "@earendil-works/pi-coding-agent"
 import { Container, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import * as P from "./paths.ts";
+import { writeFileAtomic } from "./whiteboard.ts";
 import type { TeamSession, TeamState } from "./types.ts";
 
 // Footer is now handled by starship-statusline extension
@@ -57,6 +58,10 @@ function setupAgent(
   topic: string,
   whiteboardDir: string,
 ): void {
+  // P0-1: Sub-agent isolation guard — sub-agents must not register team tools
+  if (process.env.PI_IS_SUBAGENT === "true") {
+    return;
+  }
   let inboxPollInterval: ReturnType<typeof setInterval> | null = null;
   let sessionCtx: ExtensionContext | null = null;
 
@@ -114,15 +119,31 @@ function setupAgent(
     try {
       const ip = P.inboxPath(process.cwd(), sessionId, agentName);
       if (!fs.existsSync(ip)) return;
-      const all = JSON.parse(fs.readFileSync(ip, "utf-8"));
+      let all: any[];
+      try {
+        all = JSON.parse(fs.readFileSync(ip, "utf-8"));
+      } catch {
+        // FP-010: corrupt/empty inbox (partial write from raw writeFileSync)
+        console.warn(`teammode: deliverInbox skipping corrupt inbox file: ${ip}`);
+        return;
+      }
       const unread = all.filter((m: any) => !m.read);
       if (unread.length === 0) return;
       // Mark as delivered so they aren't re-shown on resume or next cycle
       for (const m of unread) m.read = true;
-      fs.writeFileSync(ip, JSON.stringify(all, null, 2));
+      // P0-9: Catch write failure and revert mark-read to prevent message loss
+      try {
+        writeFileAtomic(ip, JSON.stringify(all, null, 2));
+      } catch (err) {
+        console.error("teammode: deliverInbox write failed, reverting mark-read:", err);
+        for (const m of unread) m.read = false;
+        return;
+      }
       const summary = unread.map((m: any) => `[${m.from}]: ${m.text.slice(0, 200)}`).join("\n");
       pi.sendUserMessage(`📬 ${unread.length} new team message(s) [${source}]:\n${summary}\n\nRead the whiteboard and respond.`, { deliverAs: "followUp" });
-    } catch { /* silent */ }
+    } catch (err) {
+      console.error("teammode: deliverInbox failed:", err);
+    }
   }
 
   function connectNotifySocket(): void {
@@ -145,7 +166,9 @@ function setupAgent(
           if (msg.op === "notify") {
             deliverInbox("⚡socket");
           }
-        } catch { /* skip */ }
+        } catch (err) {
+          console.warn("teammode: unparseable socket data:", data.slice(0, 100));
+        }
       }
     });
     sock.on("error", () => {
@@ -167,6 +190,7 @@ function setupAgent(
     name: "write_inbox",
     label: "Write Inbox",
     description: "Send a coordination message to a teammate. For analysis, write to the whiteboard.",
+    promptSnippet: "write_inbox(to: string, text: string) — Send a coordination message to a teammate.",
     parameters: Type.Object({
       to: Type.String({ description: "Agent name (Alpha, Beta, Gamma, etc.)" }),
       text: Type.String({ description: "Message" }),
@@ -178,7 +202,7 @@ function setupAgent(
       let msgs: any[] = [];
       if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
       msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
-      fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+      writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       // Notify target agent via socket push (fire-and-forget)
       socketRequest({ op: "notify", agent: params.to, type: "inbox" }).catch(() => {});
       // Mark sender's own inbox as read — canonical acknowledgment
@@ -188,7 +212,7 @@ function setupAgent(
           const myMsgs = JSON.parse(fs.readFileSync(myIp, "utf-8"));
           let changed = false;
           for (const m of myMsgs) { if (!m.read) { m.read = true; changed = true; } }
-          if (changed) fs.writeFileSync(myIp, JSON.stringify(myMsgs, null, 2));
+          if (changed) writeFileAtomic(myIp, JSON.stringify(myMsgs, null, 2));
         }
       } catch { /* best-effort */ }
       return { content: [{ type: "text", text: `Sent to ${params.to}.` }], details: {} };
@@ -199,6 +223,7 @@ function setupAgent(
     name: "read_inbox",
     label: "Read Inbox",
     description: "Check your inbox for messages from teammates.",
+    promptSnippet: "read_inbox(mark_read?: boolean) — Check your inbox for messages from teammates.",
     parameters: Type.Object({
       mark_read: Type.Optional(Type.Boolean({ description: "Mark as read", default: true })),
     }),
@@ -210,7 +235,7 @@ function setupAgent(
       const unread = msgs.filter((m: any) => !m.read);
       if (params.mark_read !== false) {
         for (const m of msgs) m.read = true;
-        fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+        writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       }
       if (msgs.length === 0) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
       const text = msgs.map((m: any, i: number) =>
@@ -224,6 +249,7 @@ function setupAgent(
     name: "broadcast_message",
     label: "Broadcast",
     description: "Send a message to all other teammates.",
+    promptSnippet: "broadcast_message(text: string) — Send a message to all other teammates.",
     parameters: Type.Object({ text: Type.String({ description: "Message" }) }),
     async execute(_id, params) {
       const cfgPath = P.configPath(process.cwd(), sessionId);
@@ -237,8 +263,7 @@ function setupAgent(
         let msgs: any[] = [];
         if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
         msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
-        fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
-        sent++;
+        writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       }
       return { content: [{ type: "text", text: `Broadcast to ${sent} teammate(s).` }], details: {} };
     },
@@ -250,6 +275,7 @@ function setupAgent(
     label: "Whiteboard Write",
     description:
       "Write to a specific section of the team whiteboard. Use for status updates, topic listings, open questions, decisions, votes, and contributions. NEVER use the built-in write or edit tools for whiteboard.md.",
+    promptSnippet: "team_whiteboard_write(section: string, content: string) — Write to a whiteboard section.",
     parameters: Type.Object({
       section: Type.Union([
         Type.Literal("status"),
@@ -303,6 +329,7 @@ function setupAgent(
     label: "Topic Write",
     description:
       "Write a new discussion topic file or update an existing one in topics/. Use for all substantive contributions. NEVER use the built-in write or edit tools for files under topics/.",
+    promptSnippet: "team_topic_write(path: string, content: string, replyTo?: string) — Write a topic file under topics/.",
     parameters: Type.Object({
       path: Type.String({
         description:
@@ -311,6 +338,10 @@ function setupAgent(
       content: Type.String({
         description: "Full markdown content of the topic file",
       }),
+      // P0-7: Deterministic link management — agent sets replyTo, server generates Links
+      replyTo: Type.Optional(Type.String({
+        description: "Optional parent topic path (e.g., '001-analysis.md' or 'topics/001-analysis.md')",
+      })),
     }),
     async execute(_id: string, params: any, signal?: AbortSignal) {
       try {
@@ -319,6 +350,8 @@ function setupAgent(
             op: "topic_write",
             path: `topics/${params.path}`,
             content: params.content,
+            replyTo: params.replyTo,
+            agent: agentName,
           },
           signal,
         );
@@ -345,6 +378,7 @@ function setupAgent(
     name: "team_vote",
     label: "Team Vote",
     description: "Cast a structured vote on the current round's convergence.",
+    promptSnippet: "team_vote(vote: 'converged'|'needs_discussion', reason: string) — Cast a structured vote.",
     parameters: Type.Object({
       vote: Type.Union([
         Type.Literal("converged"),
@@ -378,6 +412,7 @@ function setupAgent(
     name: "team_silent",
     label: "Team Silent",
     description: "Signal that you have no further contributions. Only available in waiting states (converged, summarizing, executing, complete). Blocked in active and verifying states.",
+    promptSnippet: "team_silent() — Signal that you have no further contributions.",
     parameters: Type.Object({}),
     async execute(_id, _params) {
       const cfg = readConfig();
@@ -403,6 +438,7 @@ function setupAgent(
       "Use action 'approved' if the summary is accurate and complete, " +
       "or 'revision_needed' if changes are required. Include an optional " +
       "comment explaining your reasoning.",
+    promptSnippet: "team_summary_write(action: 'approved'|'revision_needed', comment?: string) — Verify a consensus summary.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("approved"),

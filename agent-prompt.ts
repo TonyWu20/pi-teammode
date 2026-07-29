@@ -55,7 +55,9 @@ session files; use the team-specific tools instead.
 
 - **team_whiteboard_write(section, content)**: Write to a whiteboard section
   (status, topics, open-questions, decisions, contributions, vote)
-- **team_topic_write(path, content)**: Write a topic file under topics/
+- **team_topic_write(path, content, replyTo?)**: Write a topic file under topics/
+  Use \`replyTo\` to specify the parent topic file name (e.g., "001-analysis.md").
+  The Links section is generated automatically — do NOT include it in content.
 - **team_summary_write(action, comment?)**: Verify a consensus summary during the \`verifying\` phase.
   \`action\` must be \`"approved"\` (summary is accurate) or \`"revision_needed"\` (changes required).
   Include optional \`comment\` explaining your reasoning.
@@ -153,19 +155,5 @@ Produce a comprehensive summary covering:
 5. **Recommendations** — actionable next steps if applicable
 
 Write this summary to the file specified in the conductor's inbox message (e.g., \`summary-<round>.md\`). Do NOT write to a plain \`summary.md\` — always use the round-specific filename.
-`.trim();
-}
-
-/**
- * Prompt for other agents to verify the summary.
- */
-export function buildVerificationPrompt(agent: AgentConfig): string {
-  return `
-[TEAM] The summary has been written. Read it at the whiteboard and provide your verification using the **team_summary_write** tool:
-
-- \`team_summary_write({ action: "approved", comment: "Looks good" })\` — if the summary is accurate and complete
-- \`team_summary_write({ action: "revision_needed", comment: "<specific issue>" })\` — if something is missing or misrepresented
-
-Be precise about what needs revision.
 `.trim();
 }

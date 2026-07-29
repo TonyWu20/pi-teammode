@@ -51,8 +51,10 @@ export async function writeFileSerialized(
   content: string | Buffer,
 ): Promise<void> {
   const prev = writeChains.get(filePath) ?? Promise.resolve();
-  // Swallow previous error so one failed write doesn't poison the chain
-  const next = prev.catch(() => {}).then(() => writeFileAtomic(filePath, content));
+  // P1-4: Log prior error before continuing chain
+  const next = prev.catch((err) => {
+    console.error("teammode: prior write in serialized chain failed:", err);
+  }).then(() => writeFileAtomic(filePath, content));
   writeChains.set(filePath, next);
   // Clean up resolved chains to prevent memory leak
   next.finally(() => {
@@ -127,7 +129,8 @@ export function initWhiteboard(session: TeamSession): void {
 export function readWhiteboard(session: TeamSession): string {
   try {
     return fs.readFileSync(whiteboardPath(session), "utf-8");
-  } catch {
+  } catch (err) {
+    console.warn(`teammode: cannot read whiteboard:`, err);
     return "";
   }
 }
@@ -138,7 +141,8 @@ export function readTopic(session: TeamSession, topicFile: string): string {
       path.join(session.whiteboardDir, topicFile),
       "utf-8",
     );
-  } catch {
+  } catch (err) {
+    console.warn(`teammode: cannot read topic:`, err);
     return "";
   }
 }
@@ -147,7 +151,8 @@ export function readConsensus(session: TeamSession): ConsensusState {
   try {
     const raw = fs.readFileSync(consensusPath(session), "utf-8");
     return JSON.parse(raw) as ConsensusState;
-  } catch {
+  } catch (err) {
+    console.error("teammode: cannot read legacy consensus.json:", err);
     return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
   }
 }
@@ -158,7 +163,8 @@ export function getTopicFiles(session: TeamSession): string[] {
       .readdirSync(topicsDir(session))
       .filter((f) => f.endsWith(".md"))
       .map((f) => `topics/${f}`);
-  } catch {
+  } catch (err) {
+    console.error("teammode: cannot read topics directory:", err);
     return [];
   }
 }
@@ -445,7 +451,8 @@ export function readSummary(session: TeamSession): string {
       path.join(session.whiteboardDir, "summary.md"),
       "utf-8",
     );
-  } catch {
+  } catch (err) {
+    console.warn(`teammode: cannot read summary:`, err);
     return "";
   }
 }

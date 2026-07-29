@@ -300,7 +300,13 @@ export function writeInbox(
   if (fs.existsSync(filePath)) {
     try {
       msgs = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-    } catch { /* ignore */ }
+    } catch (err) {
+      // P0-8: Log corruption, preserve backup before overwriting
+      console.error(`teammode: corrupted inbox for ${agentName}, backing up:`, err);
+      try {
+        fs.renameSync(filePath, filePath + `.corrupted-${Date.now()}`);
+      } catch { /* rename failed, will overwrite */ }
+    }
   }
   msgs.push(message);
   fs.writeFileSync(filePath, JSON.stringify(msgs, null, 2));
@@ -323,7 +329,8 @@ export function readInbox(
       fs.writeFileSync(filePath, JSON.stringify(all, null, 2));
     }
     return all;
-  } catch {
+  } catch (err) {
+    console.error("teammode: corrupted inbox read for", agentName, err);
     return [];
   }
 }
@@ -423,8 +430,6 @@ async function handleChanges(
     const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
     const summaryRound = lastConsensus && lastConsensus.type === "consensus_reached" ? lastConsensus.round : 1;
     const summaryFile = `summary-${summaryRound}.md`;
-    // Pin verification round on session to prevent race during verifying
-    (session as any).verificationRound = summaryRound;
 
     for (let i = 1; i < session.agents.length; i++) {
       writeInbox(session, session.agents[i].name, {
@@ -455,7 +460,8 @@ async function handleChanges(
     }
     if (file.startsWith("topics/")) {
       const content = readFile(session, file);
-      let m = content.match(/\*\*Author\*\*:\s*(.+)/);
+      // P0-6: Anchor to line-start to prevent matching inside code blocks
+      let m = content.match(/^\*\*Author\*\*:\s*(.+)/m);
       if (!m) m = content.match(/^#{1,2}\s*\[([^\]]+)\]/m);
       if (m) { author = m[1]; break; }
     }
@@ -711,16 +717,23 @@ function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
       fs.writeFileSync(jsonlPath, lines);
       // Rename legacy file
       fs.renameSync(legacyPath, legacyPath + ".bak");
-    } catch { /* migration failed — start fresh */ }
+    } catch (err) {
+      console.error("teammode: consensus migration failed, keeping legacy data:", err);
+    }
   }
 
   if (!fs.existsSync(jsonlPath)) return [];
   try {
     const content = fs.readFileSync(jsonlPath, "utf-8");
     return content.split("\n").filter(Boolean).map((line) => {
-      try { return JSON.parse(line) as ConsensusEvent; } catch { return null; }
+      try { return JSON.parse(line) as ConsensusEvent; } catch (err) {
+        // P0-10: Log corrupt lines instead of silently dropping votes
+        console.warn("teammode: corrupted consensus event line:", line.slice(0, 200));
+        return null;
+      }
     }).filter(Boolean) as ConsensusEvent[];
-  } catch {
+  } catch (err) {
+    console.error("teammode: cannot read consensus events:", err);
     return [];
   }
 }
@@ -965,14 +978,11 @@ function checkConsensus(session: TeamSession): void {
 
 function checkVerificationComplete(session: TeamSession): void {
   if (session.state !== "verifying") return;
-  // Use pinned verificationRound if available (M7), fall back to live query
-  let summaryRound: number | undefined = (session as any).verificationRound;
-  if (!summaryRound) {
-    const events = readConsensusEvents(session);
-    const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
-    if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
-    summaryRound = lastConsensus.round;
-  }
+  // P2-4: Always resolve round from consensus events (no pinning)
+  const events = readConsensusEvents(session);
+  const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+  if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
+  const summaryRound = lastConsensus.round;
   const summaryContent = readFile(session, `summary-${summaryRound}.md`);
   if (!summaryContent) return;
 
@@ -986,6 +996,21 @@ function checkVerificationComplete(session: TeamSession): void {
     verdicts.set(agentName, verdict);
   }
 
+  // P0-4: Dedup sweep — if duplicate headings found, rewrite file with unique entries
+  const headingCount = (summaryContent.match(headingRegex) || []).length;
+  if (headingCount > verdicts.size) {
+    const summaryPath = path.join(session.whiteboardDir, `summary-${summaryRound}.md`);
+    let clean = summaryContent.replace(
+      /###\s*Verification:\s*\w+\s*[-\u2014]\s*(?:APPROVED|REVISION_NEEDED)[\s\S]*?(?=\n###\s|\n*$)/gi,
+      ""
+    ).trimEnd();
+    for (const [agent, verdict] of verdicts) {
+      clean += `\n\n### Verification: ${agent} — ${verdict}\n`;
+    }
+    fs.writeFileSync(summaryPath, clean + "\n");
+    console.warn(`teammode: deduped ${headingCount} headings to ${verdicts.size} unique verdicts in summary-${summaryRound}.md`);
+  }
+
   // REVISION_NEEDED from non-Alpha agents (B5): revert to active, notify Alpha
   const alphaName = session.agents[0].name;
   const revisionsNeeded = [...verdicts.entries()].filter(
@@ -993,6 +1018,32 @@ function checkVerificationComplete(session: TeamSession): void {
   );
 
   if (revisionsNeeded.length > 0) {
+    // P0-3: Track revision count per round, cap at 3
+    const revKey = `revisionCount_${summaryRound}`;
+    const revisionCount = ((session as any)[revKey] || 0) + 1;
+    (session as any)[revKey] = revisionCount;
+
+    if (revisionCount >= 3) {
+      // Cap reached — force-complete with dissent recording
+      const dissentSection = revisionsNeeded
+        .map(([agent]) => `- **${agent}**: requested revision`)
+        .join("\n");
+      const summaryPath = path.join(session.whiteboardDir, `summary-${summaryRound}.md`);
+      fs.appendFileSync(
+        summaryPath,
+        `\n\n### Unresolved Dissents\n${dissentSection}\n`
+      );
+      setTeamState(session, "waiting_for_user");
+      updateWhiteboardStatus(session, `Round ${summaryRound} revised ${revisionCount} times — waiting for human`);
+      broadcastToAll(session, "conductor",
+        `Round ${summaryRound} revised ${revisionCount} times. Waiting for human conductor to resolve the deadlock.`
+      );
+      if (conductorCtx) {
+        conductorCtx.ui.notify(`⏰ Round ${summaryRound} revised ${revisionCount} times — human escalation`, "warn");
+      }
+      return;
+    }
+
     const reasons = revisionsNeeded.map(([agent]) => agent).join(", ");
     setTeamState(session, "active");
     updateWhiteboardStatus(session, `Revisions requested (round ${summaryRound}) - ${reasons}`);
@@ -1344,13 +1395,17 @@ function startWriteServer(session: TeamSession): void {
           const msg = JSON.parse(line);
           if (msg.op === "subscribe") {
             subscribedAgent = msg.agent;
+            // P1-1: Warn when replacing existing socket (sub-agent collision detection)
+            if (agentSockets.has(msg.agent)) {
+              console.warn(`teammode: replacing existing notify socket for ${msg.agent} — possible sub-agent collision`);
+            }
             agentSockets.set(msg.agent, socket);
             socket.write(JSON.stringify({ ok: true }) + "\n");
           } else if (msg.op === "notify") {
             // Forward notification to target agent's subscribed socket
             const targetSock = agentSockets.get(msg.agent);
             if (targetSock && !targetSock.destroyed) {
-              try { targetSock.write(JSON.stringify({ op: "notify", type: msg.type || "inbox" }) + "\n"); } catch { /* ignore */ }
+              try { targetSock.write(JSON.stringify({ op: "notify", type: msg.type || "inbox" }) + "\n"); } catch { console.warn("teammode: push notification failed for", msg.agent); }
             }
             socket.write(JSON.stringify({ ok: true }) + "\n");
           } else if (msg.op === "vote" && msg.agent) {
@@ -1396,7 +1451,7 @@ export function notifyAgent(session: TeamSession, agentName: string, type: strin
   const agentSockets = (session as any).agentSockets as Map<string, Socket> | undefined;
   const sock = agentSockets?.get(agentName);
   if (sock && !sock.destroyed) {
-    try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch { /* socket write failed */ }
+    try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch (err) { console.warn("teammode: push notification failed for", agentName, err); }
   }
 }
 
@@ -1412,17 +1467,14 @@ function handleSummaryVerify(
 ): void {
   (async () => {
     try {
-      // Resolve round from pinned verificationRound or from consensus events
-      let round: number | undefined = (session as any).verificationRound;
-      if (!round) {
-        const events = readConsensusEvents(session);
-        const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
-        if (!lastConsensus || lastConsensus.type !== "consensus_reached") {
-          socket.write(JSON.stringify({ ok: false, error: "No consensus reached yet. Wait for consensus before verifying." }) + "\n");
-          return;
-        }
-        round = lastConsensus.round;
+      // P2-4: Always resolve round from consensus events
+      const events = readConsensusEvents(session);
+      const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+      if (!lastConsensus || lastConsensus.type !== "consensus_reached") {
+        socket.write(JSON.stringify({ ok: false, error: "No consensus reached yet. Wait for consensus before verifying." }) + "\n");
+        return;
       }
+      const round = lastConsensus.round;
 
       const summaryFile = `summary-${round}.md`;
       const summaryPath = path.join(session.whiteboardDir, summaryFile);
@@ -1436,11 +1488,10 @@ function handleSummaryVerify(
         return;
       }
 
-      // Append structured verification block (M1) using serialized write (I1)
+      // Append structured verification block — atomic appendFileSync (P0-2, POSIX-atomic for ≤PIPE_BUF)
       const comment = msg.comment ? `\n${msg.comment}` : "";
       const block = `\n\n### Verification: ${msg.agent} — ${msg.action.toUpperCase()}${comment}\n`;
-      const existing = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, "utf-8") : "";
-      await writeFileSerialized(summaryPath, existing + block);
+      fs.appendFileSync(summaryPath, block);
 
       // M6: Set fileAuthorMap for watcher notifications
       fileAuthorMap.set(summaryPath, msg.agent);
@@ -1479,8 +1530,25 @@ async function handleWriteOp(
     return { ok: false, error: "content is required and must be a string" };
   }
   // Inject author metadata for topic files written via team_topic_write
-  if (msg.op === "topic_write" && msg.agent && !content.includes("**Author**:")) {
+  // P0-6: Use anchor regex instead of includes() to avoid matching inside code blocks
+  if (msg.op === "topic_write" && msg.agent && !/^\*\*Author\*\*:/m.test(content)) {
     content = `**Author**: ${msg.agent}\n**Created**: ${new Date().toISOString()}\n\n${content}`;
+  }
+  // P0-7: Deterministic Links generation from replyTo parameter
+  if (msg.op === "topic_write" && typeof msg.replyTo === "string" && msg.replyTo.length > 0) {
+    // Strip any agent-written **Links**: section (end-anchored, body-safe)
+    content = content.replace(/\n\*\*Links\*\*:.*$/, "");
+    // Validate replyTo target exists
+    const linkTarget = msg.replyTo.startsWith("topics/") ? msg.replyTo : `topics/${msg.replyTo}`;
+    const targetPath = path.join(session.whiteboardDir, linkTarget);
+    if (!fs.existsSync(targetPath)) {
+      return { ok: false, error: `replyTo target "${linkTarget}" does not exist.` };
+    }
+    // Reject self-references
+    if (path.basename(targetPath) === path.basename(msg.path)) {
+      return { ok: false, error: "replyTo cannot reference the same file. Root topics should omit replyTo." };
+    }
+    content = content.trimEnd() + `\n\n**Links**: [[${linkTarget}]]`;
   }
   await writeFileSerialized(target, content);
   if (msg.agent) fileAuthorMap.set(target, msg.agent);
@@ -1535,7 +1603,8 @@ function readFile(session: TeamSession, relativePath: string): string {
       path.join(session.whiteboardDir, relativePath),
       "utf-8",
     );
-  } catch {
+  } catch (err) {
+    console.warn(`teammode: cannot read file:`, err);
     return "";
   }
 }
@@ -1543,7 +1612,8 @@ function readFile(session: TeamSession, relativePath: string): string {
 function readFileRaw(absolutePath: string): string {
   try {
     return fs.readFileSync(absolutePath, "utf-8");
-  } catch {
+  } catch (err) {
+    console.warn(`teammode: cannot read file:`, err);
     return "";
   }
 }

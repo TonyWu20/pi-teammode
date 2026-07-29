@@ -60,7 +60,9 @@ export function createFooter(ctx: ExtensionContext) {
     let gitBranch: string | null = null;
     try {
       gitBranch = footerData.getGitBranch();
-    } catch {}
+    } catch (err) {
+      console.debug("teammode: git branch detection failed:", err);
+    }
 
     const dispose = footerData.onBranchChange(() => {
       _tui.requestRender();
