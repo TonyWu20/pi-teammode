@@ -24,6 +24,8 @@ import { Type } from "typebox";
 import * as P from "./paths.ts";
 import { writeFileAtomic } from "./whiteboard.ts";
 import type { TeamSession, TeamState } from "./types.ts";
+import { RecoveryHint } from "./types.ts";
+import { logError, classifyError } from "./errors.ts";
 
 // Footer is now handled by starship-statusline extension
 
@@ -115,7 +117,15 @@ function setupAgent(
   let notifyReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   function deliverInbox(source: string = "unknown"): void {
-    if (!sessionCtx) return;
+    // Phase 0 item #6: stale sessionCtx guard — re-acquire if needed
+    if (!sessionCtx) {
+      // Try to re-acquire via pi if available (session lifecycle may have replaced ctx)
+      try {
+        const ctx = (pi as any).getActiveContext?.();
+        if (ctx) sessionCtx = ctx;
+      } catch { /* re-acquire not supported */ }
+      if (!sessionCtx) return;
+    }
     try {
       const ip = P.inboxPath(process.cwd(), sessionId, agentName);
       if (!fs.existsSync(ip)) return;
@@ -124,7 +134,13 @@ function setupAgent(
         all = JSON.parse(fs.readFileSync(ip, "utf-8"));
       } catch {
         // FP-010: corrupt/empty inbox (partial write from raw writeFileSync)
-        console.warn(`teammode: deliverInbox skipping corrupt inbox file: ${ip}`);
+        logError(process.cwd(), sessionId, {
+          code: "INBOX_CORRUPT",
+          message: `Skipping corrupt inbox file: ${ip}`,
+          recovery: RecoveryHint.Correct,
+          context: "deliverInbox",
+          agent: agentName,
+        });
         return;
       }
       const unread = all.filter((m: any) => !m.read);
@@ -135,14 +151,26 @@ function setupAgent(
       try {
         writeFileAtomic(ip, JSON.stringify(all, null, 2));
       } catch (err) {
-        console.error("teammode: deliverInbox write failed, reverting mark-read:", err);
+        logError(process.cwd(), sessionId, {
+          code: "INBOX_WRITE_FAILED",
+          message: `deliverInbox write failed, reverting mark-read: ${String(err)}`,
+          recovery: RecoveryHint.Retry,
+          context: "deliverInbox",
+          agent: agentName,
+        });
         for (const m of unread) m.read = false;
         return;
       }
       const summary = unread.map((m: any) => `[${m.from}]: ${m.text.slice(0, 200)}`).join("\n");
       pi.sendUserMessage(`📬 ${unread.length} new team message(s) [${source}]:\n${summary}\n\nRead the whiteboard and respond.`, { deliverAs: "followUp" });
     } catch (err) {
-      console.error("teammode: deliverInbox failed:", err);
+      logError(process.cwd(), sessionId, {
+        code: "INBOX_DELIVER_FAILED",
+        message: `deliverInbox failed: ${String(err)}`,
+        recovery: RecoveryHint.Retry,
+        context: "deliverInbox",
+        agent: agentName,
+      });
     }
   }
 
@@ -167,7 +195,14 @@ function setupAgent(
             deliverInbox("⚡socket");
           }
         } catch (err) {
-          console.warn("teammode: unparseable socket data:", data.slice(0, 100));
+          // Unparseable socket line — log but don't crash the notification loop
+          logError(process.cwd(), sessionId, {
+            code: "SOCKET_PARSE_FAILED",
+            message: `Unparseable socket data: ${String(data).slice(0, 100)}`,
+            recovery: RecoveryHint.Correct,
+            context: "connectNotifySocket",
+            agent: agentName,
+          });
         }
       }
     });
@@ -200,7 +235,7 @@ function setupAgent(
       const dir = path.dirname(ip);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       let msgs: any[] = [];
-      if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
+      if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* new inbox, start fresh */ } }
       msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
       writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       // Notify target agent via socket push (fire-and-forget)
@@ -231,7 +266,7 @@ function setupAgent(
       const ip = P.inboxPath(process.cwd(), sessionId, agentName);
       if (!fs.existsSync(ip)) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
       let msgs: any[] = [];
-      try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {}
+      try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* empty inbox, start fresh */ }
       const unread = msgs.filter((m: any) => !m.read);
       if (params.mark_read !== false) {
         for (const m of msgs) m.read = true;
@@ -261,7 +296,7 @@ function setupAgent(
         const ip = P.inboxPath(process.cwd(), sessionId, agent.name);
         if (!fs.existsSync(path.dirname(ip))) fs.mkdirSync(path.dirname(ip), { recursive: true });
         let msgs: any[] = [];
-        if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
+        if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* new inbox */ } }
         msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
         writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       }
@@ -695,7 +730,7 @@ function setupAgent(
   pi.on("session_start", (_event, ctx) => {
     sessionCtx = ctx;
     ctx.ui.setStatus("teammode", ctx.ui.theme.fg("accent", `[${agentName} · ${role}]`));
-    try { if ((ctx.ui as any).setTitle) (ctx.ui as any).setTitle(`${sessionId}: ${agentName}`); } catch {}
+    try { if ((ctx.ui as any).setTitle) (ctx.ui as any).setTitle(`${sessionId}: ${agentName}`); } catch { /* setTitle is optional */ }
 
     // Set steering/followup to "all" so stacked inbox messages deliver at once
     try {
@@ -706,8 +741,8 @@ function setupAgent(
       }
       settings.followUpMode = "all";
       settings.steeringMode = "all";
-      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-    } catch {}
+      writeFileAtomic(settingsPath, JSON.stringify(settings, null, 2));
+    } catch { /* best-effort settings */ }
 
     // Persistent socket for push notifications (inbox delivery)
     connectNotifySocket();
@@ -815,6 +850,7 @@ function setupAgent(
       // 4. Assistant message exists but no required tool → nudge
       return true;
     } catch {
+      // scanConversation is best-effort; errors mean no nudge needed
       return false;
     }
   }
@@ -849,7 +885,7 @@ function setupAgent(
     if (inboxPollInterval) { clearInterval(inboxPollInterval); inboxPollInterval = null; }
     if (notifyReconnectTimer) { clearTimeout(notifyReconnectTimer); notifyReconnectTimer = null; }
     if (notifyConnection && !notifyConnection.destroyed) {
-      try { notifyConnection.destroy(); } catch { /* ignore */ }
+      try { notifyConnection.destroy(); } catch { /* already closed */ }
     }
     notifyConnection = null;
   });
@@ -900,7 +936,12 @@ function setupConductor(pi: ExtensionAPI): void {
             updateFooter(pi, ctx);
           } catch (err: any) {
             ctx.ui.notify(`Error starting team: ${err.message}`, "error");
-            console.error("TeamMode start error:", err);
+            logError(ctx.cwd, "?", {
+              code: "TEAM_START_FAILED",
+              message: `Error starting team: ${String(err)}`,
+              recovery: RecoveryHint.Escalate,
+              context: "/team start",
+            });
           }
           return;
         }
@@ -1144,11 +1185,10 @@ function updateFooter(pi: ExtensionAPI, ctx: ExtensionContext): void {
           // Stale session — mark as stopped so we don't check again
           try {
             config.state = "stopped";
-            fs.writeFileSync(cfg, JSON.stringify(config, null, 2));
-          } catch { /* best effort */ }
+            writeFileAtomic(cfg, JSON.stringify(config, null, 2));
+          } catch { /* best effort: stale marker */ }
         }
-      } catch {}
-    }
+      } catch { /* skip corrupt config in footer */ }
   }
   ctx.ui.setStatus("teammode", undefined);
 }

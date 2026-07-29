@@ -112,7 +112,7 @@ export async function createTeam(
     agents,
     state: "forming" as TeamState,
   };
-  fs.writeFileSync(P.configPath(ctx.cwd, id), JSON.stringify(config, null, 2));
+  writeFileAtomic(P.configPath(ctx.cwd, id), JSON.stringify(config, null, 2));
 
   const session: TeamSession = {
     id,
@@ -311,7 +311,7 @@ export function writeInbox(
     }
   }
   msgs.push(message);
-  fs.writeFileSync(filePath, JSON.stringify(msgs, null, 2));
+  writeFileAtomic(filePath, JSON.stringify(msgs, null, 2));
   // Push socket notification so agent can wake immediately (poll fallback if socket unavailable)
   notifyAgent(session, agentName, "inbox");
 }
@@ -328,7 +328,7 @@ export function readInbox(
     const all: InboxMessage[] = JSON.parse(fs.readFileSync(filePath, "utf-8"));
     if (markRead) {
       for (const m of all) m.read = true;
-      fs.writeFileSync(filePath, JSON.stringify(all, null, 2));
+      writeFileAtomic(filePath, JSON.stringify(all, null, 2));
     }
     return all;
   } catch (err) {
@@ -567,7 +567,17 @@ function setTeamState(session: TeamSession, state: TeamState): void {
     } else if (state === "active") {
       cfg.designatedImplementer = null;
     }
-    fs.writeFileSync(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2), "utf-8");
+    // Phase 0 item #5: append-only state event before snapshot write (atomic audit trail)
+    const stateEvent = JSON.stringify({
+      type: "state_transition",
+      from: prev,
+      to: state,
+      ts: Date.now(),
+    }) + "\n";
+    const stateJsonlPath = path.join(P.sessionDir(process.cwd(), session.id), "state.jsonl");
+    fs.appendFileSync(stateJsonlPath, stateEvent);
+
+    writeFileAtomic(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2));
     // Update in-memory state only after persistence succeeds
     session.state = state;
   } catch (e) {
@@ -717,7 +727,7 @@ function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
       }
       // Write migrated events
       const lines = events.map((e) => JSON.stringify(e) + "\n").join("");
-      fs.writeFileSync(jsonlPath, lines);
+      writeFileAtomic(jsonlPath, lines);
       // Rename legacy file
       fs.renameSync(legacyPath, legacyPath + ".bak");
     } catch (err) {
@@ -1047,7 +1057,7 @@ function checkVerificationComplete(session: TeamSession): void {
     for (const [agent, verdict] of verdicts) {
       clean += `\n\n### Verification: ${agent} — ${verdict}\n`;
     }
-    fs.writeFileSync(summaryPath, clean + "\n");
+    writeFileAtomic(summaryPath, clean + "\n");
     console.warn(`teammode: deduped ${headingCount} headings to ${verdicts.size} unique verdicts in summary-${summaryRound}.md`);
   }
 
@@ -1274,7 +1284,7 @@ export async function resumeSession(
         const msgs = JSON.parse(fs.readFileSync(ip, "utf-8"));
         let changed = false;
         for (const m of msgs) { if (!m.read) { m.read = true; changed = true; } }
-        if (changed) fs.writeFileSync(ip, JSON.stringify(msgs, null, 2));
+        if (changed) writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       }
     } catch { /* ignore */ }
   }
@@ -1365,7 +1375,7 @@ exec ${piBin} \\
     fs.readFileSync(P.configPath(ctx.cwd, session.id), "utf-8"),
   );
   config.agents = session.agents;
-  fs.writeFileSync(
+  writeFileAtomic(
     P.configPath(ctx.cwd, session.id),
     JSON.stringify(config, null, 2),
   );

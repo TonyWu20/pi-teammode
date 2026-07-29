@@ -21,6 +21,8 @@ import type {
   WhiteboardIndex,
   WhiteboardTopic,
 } from "./types.ts";
+import { RecoveryHint } from "./types.ts";
+import { logError, classifyError } from "./errors.ts";
 
 // ── Atomic write utility ──────────────────────────────────
 
@@ -53,7 +55,13 @@ export async function writeFileSerialized(
   const prev = writeChains.get(filePath) ?? Promise.resolve();
   // P1-4: Log prior error before continuing chain
   const next = prev.catch((err) => {
-    console.error("teammode: prior write in serialized chain failed:", err);
+    // Phase 0 item #1: log prior write failure before continuing chain
+    logError(process.cwd(), "?", {
+      code: "WRITE_CHAIN_FAILED",
+      message: `Prior write in serialized chain failed: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "writeFileSerialized",
+    });
   }).then(() => writeFileAtomic(filePath, content));
   writeChains.set(filePath, next);
   // Clean up resolved chains to prevent memory leak
@@ -130,7 +138,12 @@ export function readWhiteboard(session: TeamSession): string {
   try {
     return fs.readFileSync(whiteboardPath(session), "utf-8");
   } catch (err) {
-    console.warn(`teammode: cannot read whiteboard:`, err);
+    logError(process.cwd(), session.id, {
+      code: "READ_WHITEBOARD_FAILED",
+      message: `Cannot read whiteboard: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readWhiteboard",
+    });
     return "";
   }
 }
@@ -142,7 +155,12 @@ export function readTopic(session: TeamSession, topicFile: string): string {
       "utf-8",
     );
   } catch (err) {
-    console.warn(`teammode: cannot read topic:`, err);
+    logError(process.cwd(), session.id, {
+      code: "READ_TOPIC_FAILED",
+      message: `Cannot read topic ${topicFile}: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readTopic",
+    });
     return "";
   }
 }
@@ -152,7 +170,13 @@ export function readConsensus(session: TeamSession): ConsensusState {
     const raw = fs.readFileSync(consensusPath(session), "utf-8");
     return JSON.parse(raw) as ConsensusState;
   } catch (err) {
-    console.error("teammode: cannot read legacy consensus.json:", err);
+    logError(process.cwd(), session.id, {
+      code: "READ_CONSENSUS_FAILED",
+      message: `Cannot read legacy consensus.json: ${String(err)}`,
+      recovery: RecoveryHint.Correct,
+      context: "readConsensus",
+      suggestion: "The consensus.jsonl file is the authoritative source.",
+    });
     return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
   }
 }
@@ -164,7 +188,12 @@ export function getTopicFiles(session: TeamSession): string[] {
       .filter((f) => f.endsWith(".md"))
       .map((f) => `topics/${f}`);
   } catch (err) {
-    console.error("teammode: cannot read topics directory:", err);
+    logError(process.cwd(), session.id, {
+      code: "READ_TOPICS_DIR_FAILED",
+      message: `Cannot read topics directory: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "getTopicFiles",
+    });
     return [];
   }
 }
@@ -215,7 +244,7 @@ ${parentTopicFile ? `**Replies to**: [[${parentTopicFile}]]` : ""}
       parentContent += `\n\n→ See also: [[${relativePath}]] (replied by ${agentName})`;
       writeFileAtomic(parentPath, parentContent);
     } catch {
-      // parent file might not exist yet
+      // Parent file might not exist — best-effort, no log needed.
     }
   }
 
@@ -452,7 +481,12 @@ export function readSummary(session: TeamSession): string {
       "utf-8",
     );
   } catch (err) {
-    console.warn(`teammode: cannot read summary:`, err);
+    logError(process.cwd(), session.id, {
+      code: "READ_SUMMARY_FAILED",
+      message: `Cannot read summary: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readSummary",
+    });
     return "";
   }
 }

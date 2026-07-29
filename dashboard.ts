@@ -14,6 +14,9 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { TeamSession } from "./types.ts";
+import { RecoveryHint } from "./types.ts";
+import { logError } from "./errors.ts";
+import { writeFileAtomic } from "./whiteboard.ts";
 
 const DEFAULT_PORT = 3456;
 
@@ -51,6 +54,12 @@ function readConsensusFile(session: TeamSession): any {
       const votes = [...latestPerAgent.values()];
       return { votes, spawnProposals: [], openQuestions: [], decisions: [] };
     } catch {
+      logError(process.cwd(), session.id, {
+        code: "DASHBOARD_CONSENSUS_JSONL_PARSE",
+        message: "Failed to parse consensus.jsonl for dashboard",
+        recovery: RecoveryHint.Correct,
+        context: "readConsensusFile",
+      });
       return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
     }
   }
@@ -61,16 +70,25 @@ function readConsensusFile(session: TeamSession): any {
       fs.readFileSync(path.join(session.whiteboardDir, "consensus.json"), "utf-8"),
     );
   } catch {
+    logError(process.cwd(), session.id, {
+      code: "DASHBOARD_CONSENSUS_JSON_PARSE",
+      message: "Failed to parse legacy consensus.json for dashboard",
+      recovery: RecoveryHint.Correct,
+      context: "readConsensusFile",
+    });
     return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
-  }
 }
 
 function readFileContents(session: TeamSession, relativePath: string): string {
   try {
     return fs.readFileSync(path.join(session.whiteboardDir, relativePath), "utf-8");
   } catch (err) {
-    // P1-2: Log file read failures instead of silent empty string
-    console.warn(`teammode: cannot read file:`, err);
+    logError(process.cwd(), session.id, {
+      code: "DASHBOARD_READ_FILE_FAILED",
+      message: `Cannot read ${relativePath}: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readFileContents",
+    });
     return "";
   }
 }
@@ -250,7 +268,7 @@ function buildDashboardData(session: TeamSession): any {
       const selfRefRe = new RegExp(`\\*\\*Links\\*\\*: \\[\\[${escapeRegex(topicFilePath)}\\]\\]`);
       if (selfRefRe.test(content)) {
         content = content.replace(selfRefRe, "");
-        fs.writeFileSync(path.join(topicsDir, file), content);
+        writeFileAtomic(path.join(topicsDir, file), content);
       }
       // P2-1: Auto-heal topic files missing Author metadata header
       if (!/^\*\*Author\*\*:/m.test(content)) {
@@ -258,9 +276,8 @@ function buildDashboardData(session: TeamSession): any {
         if (headingMatch) {
           const agentName = headingMatch[1];
           const healed = `**Author**: ${agentName}\n**Created**: ${new Date().toISOString()}\n\n${content}`;
-          fs.writeFileSync(path.join(topicsDir, file), healed);
+          writeFileAtomic(path.join(topicsDir, file), healed);
           content = healed;
-          console.warn(`teammode: auto-healed missing metadata for ${file}`);
         }
       }
       const titleMatch = content.match(/^#{1,2}\s+(.+)$/m);
