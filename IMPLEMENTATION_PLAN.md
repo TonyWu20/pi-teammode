@@ -1,198 +1,168 @@
-# Implementation Plan — Adversarially Reviewed
+# Implementation Plan — Adversarially Reviewed (All Findings Required)
 
-**Status**: Adversarially reviewed (Alpha + Beta + Gamma, 3 rounds, 18 findings).  
-**Files**: `index.ts`, `team-manager.ts`, `dashboard.ts`, `agent-prompt.ts`, `whiteboard.ts`  
-**Net lines**: ~120
+**Status**: Adversarially reviewed (Alpha + Beta + Gamma, 3+1 rounds, 27 findings → 25 consolidated).
+**Files**: `index.ts`, `team-manager.ts`, `dashboard.ts`, `agent-prompt.ts`, `whiteboard.ts`
+**Net lines**: ~300
 
 ---
 
-## 🔴 Blocker Fixes (6) — MUST address before implementation
+## All Required Findings (F1–F25)
 
-### B1: Server-side `summary_verify` socket op handler [TODO 1]
-
+### F1: Server-side `summary_verify` socket op handler
 **File**: `team-manager.ts` — socket dispatch (~line 1308)
 
 Add explicit `msg.op === "summary_verify"` branch in `startWriteServer()`:
-1. Resolve `lastConsensus.round` from `consensus.jsonl`
-2. Verify `summary-{round}.md` exists (else return error: "Alpha must write summary first")
+1. Resolve round from stored `session.verificationRound` (see F16)
+2. Verify `summary-{round}.md` exists (else return error)
 3. Append structured verification block: `### Verification: {agent} — APPROVED|REVISION_NEEDED\n{optional comment}\n`
-4. Set `fileAuthorMap.set(summaryPath, msg.agent)` for watcher notifications
-5. Call `checkVerificationComplete()` synchronously
-6. Detect REVISION_NEEDED → transition `verifying → active`, notify Alpha with feedback
+4. Set `fileAuthorMap.set(summaryPath, msg.agent)` (see F15)
+5. Call `checkVerificationComplete()` synchronously with idempotency guard (see F17)
 
-### B2: Prompt update — `buildVerificationPrompt()` [TODO 1 / NEW]
-
+### F2: Prompt update
 **File**: `agent-prompt.ts`
 
-Update `buildVerificationPrompt()` to instruct `team_summary_write` tool usage instead of raw `[[VERIFY:]]` markers. Add tool description to system prompt so agents know the tool exists. Update inbox text in `handleChanges()` to say "use `team_summary_write` tool" instead of "write `[[VERIFY:]]`".
+Update `buildVerificationPrompt()` to instruct `team_summary_write` tool usage instead of raw `[[VERIFY:]]`. Add tool to system prompt. Update inbox text in `handleChanges()` to say "use `team_summary_write` tool".
 
-### B3: Close raw write bypass for summary files [TODO 1]
-
+### F3: Close raw write bypass
 **File**: `index.ts` — tool_call interceptor
 
-Replace `path.basename(targetPath).startsWith("summary")` with precise regex:
-- `/^summary(-\d+)?\.md$/` — only matches `summary.md` and `summary-1.md`, `summary-2.md`, etc.
-- Allow ONLY during `verifying` state (for Alpha's initial summary write)
-- Block raw `write`/`edit` on summary files in all other states
+Replace `startsWith("summary")` with `/^summary(-\d+)?\.md$/`. Add agent identity check: only the first agent (Alpha) may use raw write. Allow ONLY in states other than `verifying`. During `verifying`, ALL agents must use `team_summary_write`.
 
-### B4: Fix verification inbox path [TODO 1]
+### F4: Fix verification inbox path
+**File**: `team-manager.ts` — `handleChanges()`
 
-**File**: `team-manager.ts` — `handleChanges()` (~line 980)
+Change `summary.md` to `summary-${lastConsensus.round}.md` in inbox message.
 
-Change the inbox message from:
-```
-Alpha has written the summary at `${whiteboardDir}/summary.md`
-```
-to:
-```
-Alpha has written the summary at `${whiteboardDir}/summary-${lastConsensus.round}.md`
-```
-
-### B5: REVISION_NEEDED flow [TODO 1 / NEW]
-
-**File**: `team-manager.ts` — `checkVerificationComplete()` and `summary_verify` handler
-
-Add REVISION_NEEDED handling:
-1. Any `REVISION_NEEDED` from a non-Alpha agent triggers immediate `verifying → active` transition
-2. Broadcast the rejection reason to all agents
-3. Notify Alpha: "Beta requested revisions: `<reason>`. Please update summary-{round}.md."
-4. Reset approval count; re-verification starts fresh when Alpha writes updated summary
-
-### B6: Nudge scanner state-specificity [TODO 1 / NEW]
-
-**File**: `index.ts` — `scanConversation()` and `agent_settled` handler
-
-When `config.state === "verifying"`:
-1. Require `team_summary_write` specifically — other team tools (including `team_silent`) do NOT suppress the nudge
-2. Update `NUDGE_MESSAGE` text for `verifying` state: "use `team_summary_write` to verify the summary" instead of "use team_vote to cast your vote"
-
----
-
-## 🟡 Must-Fix (7) — Address during implementation
-
-### M1: Agent dedup + structured heading format [TODO 1.6]
-
-**File**: `team-manager.ts` — `checkVerificationComplete()`
-
-Define structured heading format for verification blocks:
-```
-### Verification: {AgentName} — APPROVED
-```
-```
-### Verification: {AgentName} — REVISION_NEEDED
-{comment}
-```
-
-Update scanner regex: `/###\s*Verification:\s*(\w+)\s*[—–-]\s*(APPROVED|REVISION_NEEDED)/`
-Deduplicate by agent name (latest block per agent wins). Keep old `[[VERIFY:]]` regex as fallback for backward compatibility but log a warning.
-
-### M2: `/team release` → keep as is or rename to `/team unlock` [TODO 3]
-
-**Files**: `index.ts` + `team-manager.ts`
-
-Do NOT rename to `/team lock` (confusing — "lock" implies applying a lock, not removing one). Keep as `/team release` with 🔓 emoji, OR rename to `/team unlock`. Do not change 🔓→🔒.
-
-### M3: `ts`/`timestamp` field mismatch [TODO 2]
-
-**File**: `team-manager.ts` — `setDesignatedImplementer()` and `clearDesignatedImplementer()`
-
-Change `ts: Date.now()` to `timestamp: new Date().toISOString()` in both functions' `writeInbox()` calls. This matches the `InboxMessage` interface which expects `timestamp: string`.
-
-### M4: State-aware nudge message text [TODO 1]
-
-**File**: `index.ts` — `NUDGE_MESSAGE` constant
-
-Generate nudge message dynamically based on `config.state`:
-- `verifying`: "use `team_summary_write` to verify the summary"
-- `active`: "use `team_vote` to cast your vote"
-- `executing`: "use `team_whiteboard_write` or `team_topic_write` to report progress"
-
-### M5: `/team execute` state validation reconciliation [TODO 2]
-
-**Files**: `index.ts` + `team-manager.ts`
-
-Reconcile the two state checks:
-- Command handler allows `converged`, `summarizing`, `verifying`, `active`
-- `setDesignatedImplementer()` blocks `converged`, `summarizing`
-- **Fix**: Command handler should match `setDesignatedImplementer()` — allow only `active` and `verifying`. Update `VALID_TRANSITIONS` to include `verifying → executing`.
-
-### M6: `fileAuthorMap` for `summary_verify` op [TODO 1]
-
-**File**: `team-manager.ts` — `summary_verify` handler
-
-Set `fileAuthorMap.set(summaryPath, msg.agent)` in the new `summary_verify` socket handler so the watcher notification correctly attributes the change.
-
-### M7: Store `verificationRound` on session [TODO 1]
-
+### F5: REVISION_NEEDED flow
 **File**: `team-manager.ts`
 
-When transitioning to `verifying` state, store `session.verificationRound = lastConsensus.round`. Use this pinned value in `checkVerificationComplete()` and the `summary_verify` handler instead of dynamically re-reading `consensus.jsonl`.
+1. Any REVISION_NEEDED from non-Alpha → immediate `verifying → active`
+2. Broadcast rejection reason to all agents
+3. Notify Alpha with specific feedback
+4. Reset approval count
+5. Alpha calling `team_summary_write` → error: "Alpha does not verify own summary."
+
+### F6: Nudge scanner state-specificity
+**File**: `index.ts` — `scanConversation()`
+
+During `verifying`: require `team_summary_write` specifically. Other team tools do NOT suppress nudge. Implement via pre-check before TEAM_TOOL_NAMES lookup.
+
+### F7: Agent dedup + structured heading format
+**File**: `team-manager.ts` — `checkVerificationComplete()`
+
+Format: `### Verification: {AgentName} — APPROVED|REVISION_NEEDED`
+Regex: `/###\s*Verification:\s*(\w+)\s*[—–-]\s*(APPROVED|REVISION_NEEDED)/`
+Deduplicate by agent name. **No legacy `[[VERIFY:]]` regex fallback.**
+
+### F8: `/team release` naming
+**Files**: `index.ts` + `team-manager.ts`
+
+Keep `/team release` with 🔓 emoji. Do NOT rename to `/team lock`. Add `/team unlock` as alias.
+
+### F9: `ts`/`timestamp` field mismatch
+**File**: `team-manager.ts`
+
+Change `ts: Date.now()` to `timestamp: new Date().toISOString()` in `setDesignatedImplementer()` and `clearDesignatedImplementer()`.
+
+### F10: State-aware nudge message
+**File**: `index.ts`
+
+Dynamic text per state: `verifying` → "use team_summary_write", `active` → "use team_vote", `executing` → "use team_whiteboard_write or team_topic_write".
+
+### F11: `/team execute` state validation
+**Files**: `index.ts` + `team-manager.ts`
+
+Remove `converged`/`summarizing` from command handler gate. Add `verifying → executing` to VALID_TRANSITIONS. Reject with clear error message.
+
+### F12: Remove dead `parseVerifyVotes()`
+**File**: `whiteboard.ts`
+
+### F13: Remove orphan `consensus.json` write
+**File**: `whiteboard.ts` — `initWhiteboard()`
+
+### F14: File existence check in `summary_verify`
+**File**: `team-manager.ts` — socket handler
+
+Return error if `summary-{round}.md` doesn't exist.
+
+### F15: `fileAuthorMap` for `summary_verify`
+**File**: `team-manager.ts` — socket handler
+
+### F16: Store `verificationRound` on session
+**File**: `team-manager.ts`
+
+Pin `session.verificationRound` on entering `verifying` state. Use in `checkVerificationComplete()` and socket handler.
+
+### F17: Double-call idempotency guard
+**File**: `team-manager.ts` — `checkVerificationComplete()`
+
+Guard against double-execution when socket handler + watcher both call `checkVerificationComplete()`.
+
+### F18: Precise summary regex (folded into F3)
+
+### F19: B3 state gate correction: `"verifying"` → `"active"/"summarizing"` plus agent check (folded into F3)
+
+### F20: Merge duplicate B1/B5 REVISION_NEEDED (folded into F5)
+
+### F21: Merge duplicate B6/M4 nudge specs (folded into F6 + F10)
+
+### F22: Alpha `team_summary_write` error (folded into F5)
+
+### F23: TEAM_TOOL_NAMES mechanism clarification (folded into F6)
+
+### F24: Document interceptor interaction (folded into F3)
+
+### F25: Lines estimate: ~300
 
 ---
 
-## 🟢 Nice-to-Have (5) — Defer to follow-up
-
-- **N1**: File existence check in `summary_verify` — return error if `summary-{round}.md` doesn't exist
-- **N2**: Double `checkVerificationComplete()` call idempotency guard (socket + watcher both fire)
-- **N3**: Remove orphan `consensus.json` write from `initWhiteboard()` in `whiteboard.ts`
-- **N4**: Remove dead `parseVerifyVotes()` from `whiteboard.ts`
-- **N5**: Use precise regex `/^summary(-\d+)?\.md$/` in interceptor instead of `startsWith("summary")`
-
----
-
-## Original TODOs (Revised)
+## TODOs
 
 ### TODO 1: `verifying` state + `team_summary_write` tool
+**Files**: `index.ts` + `team-manager.ts` + `agent-prompt.ts` + `whiteboard.ts`
 
-**Files**: `index.ts` + `team-manager.ts` + `agent-prompt.ts`  
-**Incorporates**: B1, B2, B3, B4, B5, B6, M1, M4, M6, M7, N1, N2, N5
-
-1. **State gate**: add `"verifying"` to nudge eligibility check, with state-specific logic (B6)
-2. **TEAM_TOOL_NAMES**: add `"team_summary_write"`; during `verifying`, require it specifically (B6)
-3. **Register `team_summary_write` tool** in `setupAgent()`: parameters `{ action: "approved"|"revision_needed", comment?: string }`, sends `socketRequest({ op: "summary_verify", agent, action, comment })`
-4. **Socket op handler `"summary_verify"`** in `startWriteServer()`: resolve round → verify file exists → append structured block → set fileAuthorMap → call checkVerificationComplete (B1, M6, N1)
-5. **Update verification inbox text**: reference `summary-{round}.md` (not `summary.md`), instruct `team_summary_write` usage (B4, B2)
-6. **Update `checkVerificationComplete()`**: structured heading scan + agent-name dedup, handle REVISION_NEEDED → revert to active, store/use `verificationRound` (M1, B5, M7)
-7. **Close raw write bypass**: replace `startsWith("summary")` with precise regex, gate on `verifying` state (B3, N5)
-8. **Update `buildVerificationPrompt()`** in `agent-prompt.ts`: reference `team_summary_write` (B2)
-9. **State-aware nudge message**: different text per state (M4)
-10. **Idempotency guard**: for double `checkVerificationComplete()` calls (N2)
+1. State gate: add `"verifying"` to nudge check, state-specific logic (F6)
+2. TEAM_TOOL_NAMES: add `"team_summary_write"`; during verifying, require it specifically (F6)
+3. Register `team_summary_write` tool: params `{ action, comment? }`, socketRequest to `summary_verify` op
+4. Socket op handler `"summary_verify"`:
+   - Resolve round from `session.verificationRound` (F16)
+   - Verify file exists — error if not (F14)
+   - Reject Alpha calls with error (F5, F22)
+   - Append structured heading block (F7)
+   - Set fileAuthorMap (F15)
+   - Detect REVISION_NEEDED → transition, notify (F5)
+   - Call checkVerificationComplete with idempotency guard (F1, F17)
+   - Use serialized write (writeFileSerialized, I1)
+5. Update verification inbox: `summary-{round}.md`, `team_summary_write` usage (F4, F2)
+6. Rewrite `checkVerificationComplete()`: verificationRound, structured scan, dedup, REVISION_NEEDED flow, NO `[[VERIFY:]]` fallback (F7, F16, F5)
+7. Close raw write bypass: precise regex, agent identity check, `state !== "verifying"` gate (F3, F18, F19, I2)
+8. Update `buildVerificationPrompt()`: reference `team_summary_write` (F2)
+9. State-aware nudge message: dynamic per state (F10)
+10. Document interceptor: `team_summary_write` passes through (F24)
+11. Remove dead `parseVerifyVotes()` (F12)
+12. Remove orphan `consensus.json` write from `initWhiteboard()` (F13)
 
 ### TODO 2: `/team execute <agent> ["message"]`
+**Files**: `index.ts` + `team-manager.ts`
 
-**Files**: `index.ts` + `team-manager.ts`  
-**Incorporates**: M3, M5
-
-1. Parse `parts.slice(2).join(" ")` for optional message; skip if empty
-2. Pass `message?: string` to `setDesignatedImplementer(session, agentName, message?)`
-3. Write `📋 Conductor's instructions: <message>` to implementer's inbox only (after existing broadcast)
-4. **Fix `ts` → `timestamp`** in `setDesignatedImplementer()` and `clearDesignatedImplementer()` inbox messages (M3)
-5. **Reconcile state gates**: command handler + `setDesignatedImplementer()` agree on allowed states (M5)
-6. **Add `verifying → executing`** to `VALID_TRANSITIONS` (M5)
+1. Parse optional message; skip if empty
+2. Pass `message?` to `setDesignatedImplementer()`
+3. Write conductor's instructions to implementer's inbox
+4. Fix `ts` → `timestamp` (F9)
+5. Reconcile state gates; add `verifying → executing` (F11)
 
 ### TODO 3: `/team release` naming
+**Files**: `index.ts` + `team-manager.ts`
 
-**Files**: `index.ts` + `team-manager.ts`  
-**Incorporates**: M2
-
-1. Keep `/team release` as primary name, or rename to `/team unlock` — do NOT use `/team lock`
-2. Keep 🔓 emoji — do NOT change to 🔒
-3. Update help text if renamed
+1. Keep `/team release` with 🔓 emoji (F8). Add `/team unlock` as alias.
 
 ### TODO 4: `repliesTo` normalization server-side
-
 **File**: `dashboard.ts`
 
-1. Normalize `repliesTo` in `buildDashboardData()` before `computeDepths()`:
-   - Try exact match in `topicsMap`
-   - Try with `topics/` prefix
-   - Try appending `.md` extension
-   - Try prefix + `.md`
-   - Case-insensitive partial match (last resort, log warning)
-2. Strip frontend normalization from `assignThreads()`, replace with `console.warn('repliesTo not normalized:', rawRepliesTo, 'from:', topicFile)` canary
+1. Normalize in `buildDashboardData()` before `computeDepths()`: exact → prefix → .md → prefix+.md → case-insensitive partial
+2. Strip frontend normalization, add `console.warn` canary
 
 ### TODO 5: `summaryScroll` visibility guard
-
 **File**: `dashboard.ts`
 
-1. Guard `summaryScroll` capture with `classList.contains('active')`, single `getElementById` call
+1. Guard with `classList.contains('active')`

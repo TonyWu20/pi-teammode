@@ -410,10 +410,10 @@ async function handleChanges(
     }
   }
 
-  // Check if summary was just written (summarizing or converged phase)
+  // Check if summary was just written — cover initial write AND revision after REVISION_NEEDED
   const hasNewSummary = changedFiles.some(f => /^summary(-\d+)?\.md$/.test(f));
-  if ((session.state === "summarizing" || session.state === "converged") && hasNewSummary) {
-    // Alpha wrote the summary — ask others to verify
+  if ((session.state === "summarizing" || session.state === "converged" || session.state === "active") && hasNewSummary) {
+    // Alpha wrote or revised the summary — ask others to verify
     setTeamState(session, "verifying");
     updateWhiteboardStatus(session, "Verifying summary...");
     if (conductorCtx) conductorCtx.ui.notify(`📝 Team ${session.id}: Summary written. Agents are verifying.`, "info");
@@ -986,12 +986,6 @@ function checkVerificationComplete(session: TeamSession): void {
     verdicts.set(agentName, verdict);
   }
 
-  // Also parse legacy [[VERIFY:]] format as fallback (log warning for migration)
-  const legacyRegex = /[*_]{0,2}\[\[VERIFY:\s*(APPROVED|REVISION_NEEDED)\]\][*_]{0,2}/gi;
-  while (legacyRegex.exec(summaryContent) !== null) {
-    console.warn("teammode: legacy [[VERIFY:]] marker found - should use team_summary_write tool");
-  }
-
   // REVISION_NEEDED from non-Alpha agents (B5): revert to active, notify Alpha
   const alphaName = session.agents[0].name;
   const revisionsNeeded = [...verdicts.entries()].filter(
@@ -1441,10 +1435,11 @@ function handleSummaryVerify(
         return;
       }
 
-      // Append structured verification block (M1)
+      // Append structured verification block (M1) using serialized write (I1)
       const comment = msg.comment ? `\n${msg.comment}` : "";
       const block = `\n\n### Verification: ${msg.agent} — ${msg.action.toUpperCase()}${comment}\n`;
-      fs.appendFileSync(summaryPath, block);
+      const existing = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, "utf-8") : "";
+      await writeFileSerialized(summaryPath, existing + block);
 
       // M6: Set fileAuthorMap for watcher notifications
       fileAuthorMap.set(summaryPath, msg.agent);

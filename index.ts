@@ -598,11 +598,13 @@ function setupAgent(
     if (event.toolName === "write" || event.toolName === "edit") {
       // Session path: block — use team tools instead
       if (isSessionPath(targetPath)) {
-        // Allow raw write/edit on summary files ONLY during verifying state, with precise pattern
+        // Allow raw write/edit on summary files only for Alpha when NOT in verifying state (I2)
+        // During verifying, agents must use team_summary_write tool.
+        // Covers: initial write (converged/summarizing), revisions after REVISION_NEEDED (active).
         const basename = path.basename(targetPath);
         if (/^summary(-\d+)?\.md$/.test(basename)) {
           const config = readConfig();
-          if (config && config.state === "verifying") return; // Alpha writing/revising summary
+          if (config && config.agents?.[0]?.name === agentName && config.state !== "verifying") return;
         }
         return {
           block: true,
