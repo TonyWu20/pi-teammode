@@ -418,10 +418,18 @@ async function handleChanges(
     updateWhiteboardStatus(session, "Verifying summary...");
     if (conductorCtx) conductorCtx.ui.notify(`📝 Team ${session.id}: Summary written. Agents are verifying.`, "info");
 
+    // Resolve the round from consensus events for the correct summary path
+    const events = readConsensusEvents(session);
+    const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+    const summaryRound = lastConsensus && lastConsensus.type === "consensus_reached" ? lastConsensus.round : 1;
+    const summaryFile = `summary-${summaryRound}.md`;
+    // Pin verification round on session to prevent race during verifying
+    (session as any).verificationRound = summaryRound;
+
     for (let i = 1; i < session.agents.length; i++) {
       writeInbox(session, session.agents[i].name, {
         from: "conductor",
-        text: `Alpha has written the summary at \`${session.whiteboardDir}/summary.md\`. Please read it and verify. If accurate and complete, write \`[[VERIFY: APPROVED]] — <comment>\`. If something is missing or wrong, write \`[[VERIFY: REVISION_NEEDED]] — <specific issue>\`.`,
+        text: `Alpha has written the summary at \`${session.whiteboardDir}/${summaryFile}\`. Please verify it using the **team_summary_write** tool:\n\n- \`team_summary_write({ action: "approved", comment: "..." })\` — if accurate and complete\n- \`team_summary_write({ action: "revision_needed", comment: "<specific issue>" })\` — if changes are needed`,
         timestamp: new Date().toISOString(),
         read: false,
       });
@@ -578,7 +586,7 @@ const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
   converged: ["summarizing", "verifying", "active", "stopped"],
   waiting_for_user: ["active"],
   summarizing: ["verifying", "active", "stopped"],
-  verifying: ["complete", "active", "stopped"],
+  verifying: ["complete", "active", "executing", "stopped"],
   executing: ["active", "stopped"],
   complete: ["active"],
   stopped: ["active"],
@@ -590,7 +598,7 @@ function isValidTransition(current: TeamState, next: TeamState): boolean {
 }
 
 /** Set the designated implementer and enter executing state */
-export function setDesignatedImplementer(session: TeamSession, agentName: string): void {
+export function setDesignatedImplementer(session: TeamSession, agentName: string, message?: string): void {
   // Block execution during active consensus transitions.
   // Allow during "verifying" — human may need to designate implementer to fix bugs.
   if (session.state === "summarizing" || session.state === "converged") {
@@ -616,11 +624,18 @@ export function setDesignatedImplementer(session: TeamSession, agentName: string
     type: "execution_begin", agent: agentName, ts: Date.now(),
   });
   // Broadcast to all agents
+  const now = new Date().toISOString();
   for (const agent of session.agents) {
+    const text = agent.name === agentName
+      ? (message
+        ? `🔨 You are now the designated implementer. Do not edit project files unless you are ${agentName}.\n\n📋 Conductor's instructions: ${message}`
+        : `🔨 You are now the designated implementer. Do not edit project files unless you are ${agentName}.`)
+      : `🔨 ${agentName} is now the designated implementer. Do not edit project files unless you are ${agentName}.`;
     writeInbox(session, agent.name, {
       from: "conductor",
-      text: `🔨 ${agentName} is now the designated implementer. Do not edit project files unless you are ${agentName}.`,
-      ts: Date.now(),
+      text,
+      timestamp: now,
+      read: false,
     });
   }
   if (conductorCtx) {
@@ -651,11 +666,13 @@ export function clearDesignatedImplementer(session: TeamSession): void {
     type: "execution_end", agent: releasedName, ts: Date.now(),
   });
   // Broadcast to all agents
+  const now = new Date().toISOString();
   for (const agent of session.agents) {
     writeInbox(session, agent.name, {
       from: "conductor",
       text: `🔓 ${releasedName} released. Execution phase ended — back to discussion.`,
-      ts: Date.now(),
+      timestamp: now,
+      read: false,
     });
   }
   if (conductorCtx) {
@@ -948,28 +965,69 @@ function checkConsensus(session: TeamSession): void {
 
 function checkVerificationComplete(session: TeamSession): void {
   if (session.state !== "verifying") return;
-  // Find the most recent completed round's summary
-  const events = readConsensusEvents(session);
-  const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
-  if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
-  const summaryRound = lastConsensus.round;
+  // Use pinned verificationRound if available (M7), fall back to live query
+  let summaryRound: number | undefined = (session as any).verificationRound;
+  if (!summaryRound) {
+    const events = readConsensusEvents(session);
+    const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+    if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
+    summaryRound = lastConsensus.round;
+  }
   const summaryContent = readFile(session, `summary-${summaryRound}.md`);
   if (!summaryContent) return;
 
-  const verifyRegex = /[*_]{0,2}\[\[VERIFY:\s*(APPROVED|REVISION_NEEDED)\]\][*_]{0,2}/gi;
-  const approvals: string[] = [];
-  let match;
-  while ((match = verifyRegex.exec(summaryContent)) !== null) {
-    if (match[1] === "APPROVED") approvals.push(match[1]);
+  // Parse structured heading format (M1): ### Verification: {AgentName} APPROVED|REVISION_NEEDED
+  const headingRegex = /###\s*Verification:\s*(\w+)\s*[-\u2014]\s*(APPROVED|REVISION_NEEDED)/gi;
+  const verdicts = new Map<string, "APPROVED" | "REVISION_NEEDED">();
+  let headingMatch;
+  while ((headingMatch = headingRegex.exec(summaryContent)) !== null) {
+    const agentName = headingMatch[1];
+    const verdict = headingMatch[2] as "APPROVED" | "REVISION_NEEDED";
+    verdicts.set(agentName, verdict);
   }
 
-  const neededApprovals = session.agents.length - 1; // everyone except Alpha
-  if (approvals.length >= neededApprovals) {
-    setTeamState(session, "complete");
-    updateWhiteboardStatus(session, `Complete ✓ (round ${summaryRound})`);
+  // Also parse legacy [[VERIFY:]] format as fallback (log warning for migration)
+  const legacyRegex = /[*_]{0,2}\[\[VERIFY:\s*(APPROVED|REVISION_NEEDED)\]\][*_]{0,2}/gi;
+  while (legacyRegex.exec(summaryContent) !== null) {
+    console.warn("teammode: legacy [[VERIFY:]] marker found - should use team_summary_write tool");
+  }
+
+  // REVISION_NEEDED from non-Alpha agents (B5): revert to active, notify Alpha
+  const alphaName = session.agents[0].name;
+  const revisionsNeeded = [...verdicts.entries()].filter(
+    ([agent, verdict]) => verdict === "REVISION_NEEDED" && agent !== alphaName
+  );
+
+  if (revisionsNeeded.length > 0) {
+    const reasons = revisionsNeeded.map(([agent]) => agent).join(", ");
+    setTeamState(session, "active");
+    updateWhiteboardStatus(session, `Revisions requested (round ${summaryRound}) - ${reasons}`);
+    writeInbox(session, alphaName, {
+      from: "conductor",
+      text: `${reasons} requested revisions to the summary (round ${summaryRound}). Update summary-${summaryRound}.md with the requested changes.`,
+      timestamp: new Date().toISOString(),
+      read: false,
+    });
+    broadcastToAll(session, "conductor",
+      `${revisionsNeeded.length} agent(s) requested revisions to round ${summaryRound} summary. Alpha is revising.`
+    );
     if (conductorCtx) {
-      const summaryPreview = summaryContent.slice(0, 200);
-      conductorCtx.ui.notify(`✅ Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${summaryRound}.md`, "info");
+      conductorCtx.ui.notify(`Revisions requested by ${reasons} for round ${summaryRound}. Alpha notified.`, "info");
+    }
+    return;
+  }
+
+  // Count unique APPROVED from non-Alpha agents
+  const approvals = [...verdicts.entries()].filter(
+    ([agent, verdict]) => verdict === "APPROVED" && agent !== alphaName
+  ).length;
+
+  const neededApprovals = session.agents.length - 1; // everyone except Alpha
+  if (approvals >= neededApprovals) {
+    setTeamState(session, "complete");
+    updateWhiteboardStatus(session, `Complete (round ${summaryRound})`);
+    if (conductorCtx) {
+      conductorCtx.ui.notify(`Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${summaryRound}.md`, "info");
     }
     broadcastToAll(session, "conductor", `All agents have verified the summary (round ${summaryRound}). Discussion complete!`);
   }
@@ -1310,6 +1368,8 @@ function startWriteServer(session: TeamSession): void {
             });
             notifyDashboard(session);
             socket.write(JSON.stringify({ ok: true }) + "\n");
+          } else if (msg.op === "summary_verify" && msg.agent) {
+            handleSummaryVerify(session, msg, socket);
           } else {
             handleWriteOp(session, msg)
               .then((result) => socket.write(JSON.stringify(result) + "\n"))
@@ -1344,6 +1404,59 @@ export function notifyAgent(session: TeamSession, agentName: string, type: strin
   if (sock && !sock.destroyed) {
     try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch { /* socket write failed */ }
   }
+
+/**
+ * Handle summary_verify socket op (B1).
+ * Resolves the round, appends structured verification block to summary-{round}.md,
+ * sets fileAuthorMap, and calls checkVerificationComplete().
+ */
+function handleSummaryVerify(
+  session: TeamSession,
+  msg: any,
+  socket: Socket,
+): void {
+  (async () => {
+    try {
+      // Resolve round from pinned verificationRound or from consensus events
+      let round: number | undefined = (session as any).verificationRound;
+      if (!round) {
+        const events = readConsensusEvents(session);
+        const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+        if (!lastConsensus || lastConsensus.type !== "consensus_reached") {
+          socket.write(JSON.stringify({ ok: false, error: "No consensus reached yet. Wait for consensus before verifying." }) + "\n");
+          return;
+        }
+        round = lastConsensus.round;
+      }
+
+      const summaryFile = `summary-${round}.md`;
+      const summaryPath = path.join(session.whiteboardDir, summaryFile);
+
+      // N1: Verify the summary file exists before appending
+      if (!fs.existsSync(summaryPath)) {
+        socket.write(JSON.stringify({
+          ok: false,
+          error: `Summary file ${summaryFile} does not exist. Alpha must write the summary first.`,
+        }) + "\n");
+        return;
+      }
+
+      // Append structured verification block (M1)
+      const comment = msg.comment ? `\n${msg.comment}` : "";
+      const block = `\n\n### Verification: ${msg.agent} — ${msg.action.toUpperCase()}${comment}\n`;
+      fs.appendFileSync(summaryPath, block);
+
+      // M6: Set fileAuthorMap for watcher notifications
+      fileAuthorMap.set(summaryPath, msg.agent);
+
+      // B1: Call checkVerificationComplete synchronously
+      checkVerificationComplete(session);
+
+      socket.write(JSON.stringify({ ok: true }) + "\n");
+    } catch (e: any) {
+      socket.write(JSON.stringify({ ok: false, error: e.message }) + "\n");
+    }
+  })();
 }
 
 async function handleWriteOp(

@@ -243,6 +243,33 @@ function buildDashboardData(session: TeamSession): any {
         }
       }
 
+      // Server-side repliesTo normalization (TODO 4): build lookup from topics
+      const allTopicFiles = fs.existsSync(topicsDir)
+        ? fs.readdirSync(topicsDir).filter((f: string) => f.endsWith(".md")).map((f: string) => `topics/${f}`)
+        : [];
+      const topicFileSet = new Set(allTopicFiles);
+      function normalizeRepliesTo(raw: string | null): string | null {
+        if (!raw) return null;
+        // Exact match
+        if (topicFileSet.has(raw)) return raw;
+        // Try with topics/ prefix
+        const prefixed = raw.startsWith('topics/') ? raw : `topics/${raw}`;
+        if (topicFileSet.has(prefixed)) return prefixed;
+        // Try appending .md
+        if (!raw.endsWith('.md')) {
+          if (topicFileSet.has(raw + '.md')) return raw + '.md';
+          const withPrefixAndMd = `topics/${raw}.md`;
+          if (topicFileSet.has(withPrefixAndMd)) return withPrefixAndMd;
+        }
+        // Case-insensitive partial match (last resort)
+        const lower = raw.toLowerCase();
+        for (const key of topicFileSet) {
+          if (key.toLowerCase().includes(lower)) return key;
+        }
+        return raw; // Return as-is if nothing matches
+      }
+      repliesTo = normalizeRepliesTo(repliesTo);
+
       // Extract wikilinks (skip directive links like VOTE:, PROPOSE:, etc.)
       const linkRegex = /\[\[([^\]]+)\]\]/g;
       const wikilinks: string[] = [];
@@ -1187,7 +1214,9 @@ function captureState() {
     }
   });
   var summaryPane = document.getElementById('tab-summary');
-  USER_STATE.summaryScroll = summaryPane ? summaryPane.scrollTop : 0;
+  if (summaryPane && summaryPane.classList.contains('active')) {
+    USER_STATE.summaryScroll = summaryPane.scrollTop;
+  }
 
   var searchInput = document.getElementById('search-input');
   USER_STATE.searchQuery = searchInput ? searchInput.value : '';

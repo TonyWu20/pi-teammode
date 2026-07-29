@@ -389,6 +389,56 @@ function setupAgent(
     },
   });
 
+  pi.registerTool({
+    name: "team_summary_write",
+    label: "Summary Write",
+    description:
+      "Verify a consensus summary during the verification phase. " +
+      "Use action 'approved' if the summary is accurate and complete, " +
+      "or 'revision_needed' if changes are required. Include an optional " +
+      "comment explaining your reasoning.",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("approved"),
+        Type.Literal("revision_needed"),
+      ]),
+      comment: Type.Optional(Type.String({ description: "Optional comment explaining your verdict" })),
+    }),
+    async execute(_id: string, params: any, signal?: AbortSignal) {
+      try {
+        await socketRequest(
+          {
+            op: "summary_verify",
+            agent: agentName,
+            action: params.action,
+            comment: params.comment || "",
+          },
+          signal,
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Verification recorded: ${params.action}${params.comment ? ` — ${params.comment}` : ""}`,
+            },
+          ],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Verification failed: ${e.message}. Retry.`,
+            },
+          ],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
   // ── Tool interceptor whitelist ───────────────────────────
   //     Session paths: block write/edit, route through team tools.
   //     Project paths: default-deny for non-implementers, bash whitelist.
@@ -548,7 +598,12 @@ function setupAgent(
     if (event.toolName === "write" || event.toolName === "edit") {
       // Session path: block — use team tools instead
       if (isSessionPath(targetPath)) {
-        if (path.basename(targetPath).startsWith("summary")) return;
+        // Allow raw write/edit on summary files ONLY during verifying state, with precise pattern
+        const basename = path.basename(targetPath);
+        if (/^summary(-\d+)?\.md$/.test(basename)) {
+          const config = readConfig();
+          if (config && config.state === "verifying") return; // Alpha writing/revising summary
+        }
         return {
           block: true,
           reason: `Use team_whiteboard_write (whiteboard.md) or team_topic_write (topics/) instead of ${event.toolName}. These ensure serialized, race-free writes.`,
@@ -614,7 +669,12 @@ function setupAgent(
     connectNotifySocket();
   });
 
-  const NUDGE_MESSAGE = `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. If you believe the team has reached consensus, use team_vote to cast your vote. If you have nothing to add, use team_silent to stop nudges.`;
+  function buildNudgeMessage(state?: string): string {
+    if (state === "verifying") {
+      return `⚙️ [NUDGE] You received team messages but haven't verified the summary using team_summary_write. Please use team_summary_write to approve (action: "approved") or request revisions (action: "revision_needed").`;
+    }
+    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_write). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. If you believe the team has reached consensus, use team_vote to cast your vote. If you have nothing to add, use team_silent to stop nudges.`;
+  }
 
   let firstTurn = true;
   pi.on("before_agent_start", async (_event) => {
@@ -642,6 +702,7 @@ function setupAgent(
   const TEAM_TOOL_NAMES = new Set([
     "write_inbox", "broadcast_message", "team_whiteboard_write",
     "team_topic_write", "team_vote", "team_silent",
+    "team_summary_write",
   ]);
 
   pi.on("agent_settled", async (_event, ctx) => {
@@ -649,21 +710,25 @@ function setupAgent(
     const config = readConfig();
     if (!config) return;
     // State gate: only nudge in forming or active
-    if (config.state !== "forming" && config.state !== "active") return;
+    if (config.state !== "forming" && config.state !== "active" && config.state !== "verifying") return;
 
-    const needNudge = scanConversation(ctx);
+    const needNudge = scanConversation(ctx, config.state);
     if (needNudge) {
-      pi.sendUserMessage(NUDGE_MESSAGE, { deliverAs: "followUp" });
+      const nudgeMsg = buildNudgeMessage(config.state);
+      pi.sendUserMessage(nudgeMsg, { deliverAs: "followUp" });
     }
   });
 
   /** Scan conversation from most recent to oldest to decide if a nudge is needed. */
-  function scanConversation(ctx: any): boolean {
+  function scanConversation(ctx: any, state?: string): boolean {
     try {
       const sm = ctx.sessionManager;
       if (!sm || typeof sm.getEntries !== "function") return false;
       const entries: any[] = sm.getEntries();
       if (!Array.isArray(entries)) return false;
+
+      // During verifying state, only team_summary_write satisfies the nudge
+      const requiredTool = state === "verifying" ? "team_summary_write" : null;
 
       // 1. Find the most recent trigger (📬 inbox or ⚙️ nudge)
       let triggerIndex = -1;
@@ -688,15 +753,15 @@ function setupAgent(
         const msg = entry.message;
         if (!msg || msg.role !== "assistant") continue;
         hasAssistantAfter = true;
-        if (entryHasTeamToolCall(msg)) {
-          return false; // Agent used a team tool — resolved
+        if (entryHasTeamToolCall(msg, requiredTool)) {
+          return false; // Agent used the required tool — resolved
         }
       }
 
       // 3. No assistant message after trigger — agent hasn't had a chance yet
       if (!hasAssistantAfter) return false;
 
-      // 4. Assistant message exists but no team tools → nudge
+      // 4. Assistant message exists but no required tool → nudge
       return true;
     } catch {
       return false;
@@ -716,13 +781,14 @@ function setupAgent(
   }
 
   /** Check if an assistant message contains a team-tool usage. Matches by tool name regardless of block type. */
-  function entryHasTeamToolCall(msg: any): boolean {
+  function entryHasTeamToolCall(msg: any, requiredTool?: string | null): boolean {
     const content = msg.content;
     if (!content) return false;
     const blocks = Array.isArray(content) ? content : [content];
     return blocks.some((b: any) => {
       // Match by tool name — block type strings vary across pi versions ("ToolCall", "tool_call", "tool_use", etc.)
       const toolName = b.toolName || b.name || b.tool || "";
+      if (requiredTool) return toolName === requiredTool;
       return TEAM_TOOL_NAMES.has(toolName);
     });
   }
@@ -934,16 +1000,18 @@ function setupConductor(pi: ExtensionAPI): void {
 
         case "execute": {
           if (parts.length < 2) {
-            ctx.ui.notify('Usage: /team execute <agentName>', "error");
+            ctx.ui.notify('Usage: /team execute <agentName> ["message"]', "error");
             return;
           }
           const agentName = parts[1];
+          const message = parts.length > 2 ? parts.slice(2).join(" ") : undefined;
           const { listSessions, setDesignatedImplementer } = await import("./team-manager.ts");
           const sessions = listSessions();
           if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
           const session = sessions[0];
-          if (session.state !== "active" && session.state !== "converged" && session.state !== "summarizing" && session.state !== "verifying") {
-            ctx.ui.notify(`Cannot execute in state "${session.state}". Need active, converged, summarizing, or verifying.`, "error");
+          // Reconcile: match setDesignatedImplementer() — allow only active and verifying
+          if (session.state !== "active" && session.state !== "verifying") {
+            ctx.ui.notify(`Cannot execute in state "${session.state}". Need active or verifying.`, "error");
             return;
           }
           const agent = session.agents.find((a: any) => a.name === agentName);
@@ -951,13 +1019,14 @@ function setupConductor(pi: ExtensionAPI): void {
             ctx.ui.notify(`Agent "${agentName}" not found.`, "error");
             return;
           }
-          setDesignatedImplementer(session, agentName);
+          setDesignatedImplementer(session, agentName, message);
           ctx.ui.notify(`🎯 ${agentName} is now the designated implementer`, "info");
           updateFooter(pi, ctx);
           return;
         }
 
-        case "release": {
+        case "release":
+        case "unlock": {
           const { listSessions, clearDesignatedImplementer } = await import("./team-manager.ts");
           const sessions = listSessions();
           if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
@@ -968,7 +1037,7 @@ function setupConductor(pi: ExtensionAPI): void {
         }
 
         default:
-          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, release", "error");
+          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, release, unlock", "error");
       }
     },
   });

@@ -48,7 +48,7 @@ Each major topic has its own file in \`${team.whiteboardDir}/topics/\`. Threads 
 
 ### Writing to the Whiteboard
 
-Use **team_whiteboard_write** and **team_topic_write** for ALL session file writes.
+Use **team_whiteboard_write**, **team_topic_write**, and **team_summary_write** for ALL session file writes.
 These tools route through a coordinator that serializes writes — eliminating data
 loss from concurrent writes. The built-in \`write\` and \`edit\` tools are blocked for
 session files; use the team-specific tools instead.
@@ -56,6 +56,9 @@ session files; use the team-specific tools instead.
 - **team_whiteboard_write(section, content)**: Write to a whiteboard section
   (status, topics, open-questions, decisions, contributions, vote)
 - **team_topic_write(path, content)**: Write a topic file under topics/
+- **team_summary_write(action, comment?)**: Verify a consensus summary during the `verifying` phase.
+  `action` must be `"approved"` (summary is accurate) or `"revision_needed"` (changes required).
+  Include optional `comment` explaining your reasoning.
 
 Additionally: **NEVER use \`bash\` to write to session files.** Both built-in
 \`write\`/\`edit\` and \`bash\` are blocked for session paths. If you need to write
@@ -158,10 +161,10 @@ Write this summary to the file specified in the conductor's inbox message (e.g.,
  */
 export function buildVerificationPrompt(agent: AgentConfig): string {
   return `
-[TEAM] The summary has been written. Read it at the whiteboard and provide your verification.
+[TEAM] The summary has been written. Read it at the whiteboard and provide your verification using the **team_summary_write** tool:
 
-- If the summary is accurate and complete, write: \`[[VERIFY: APPROVED]]\`
-- If something is missing or misrepresented, write: \`[[VERIFY: REVISION_NEEDED]] — <specific issue>\`
+- \`team_summary_write({ action: "approved", comment: "Looks good" })\` — if the summary is accurate and complete
+- \`team_summary_write({ action: "revision_needed", comment: "<specific issue>" })\` — if something is missing or misrepresented
 
 Be precise about what needs revision.
 `.trim();

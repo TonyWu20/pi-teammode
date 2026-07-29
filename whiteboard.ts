@@ -119,14 +119,7 @@ export function initWhiteboard(session: TeamSession): void {
 
   writeFileAtomic(whiteboardPath(session), initialToc);
   writeFileAtomic(decisionsPath(session), "# Decisions\n\n");
-
-  const consensus: ConsensusState = {
-    votes: [],
-    spawnProposals: [],
-    openQuestions: [],
-    decisions: [],
-  };
-  writeConsensus(session, consensus);
+  // N3: consensus.json is no longer written here — main path uses consensus.jsonl
 }
 
 // ── Reading ────────────────────────────────────────────────
@@ -381,6 +374,7 @@ export function parseSpawnProposals(text: string): Omit<SpawnProposal, "id" | "v
   return proposals;
 }
 
+/** @deprecated N4: Use team_summary_write tool with structured heading format instead. */
 export function parseVerifyVotes(text: string): { agent: string; approved: boolean; reason?: string }[] {
   const results: { agent: string; approved: boolean; reason?: string }[] = [];
   const regex =
