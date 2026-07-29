@@ -102,6 +102,56 @@ export type TeamState =
   | "complete" // done
   | "stopped"; // human stopped
 
+// ── Error handling contract (Phase 0 item #1) ──────────────
+
+/** Recovery strategy classification for every error path. */
+export enum RecoveryHint {
+  /** Auto-retry with exponential backoff — transient failure. */
+  Retry = "retry",
+  /** Agent can correct its input and retry — invalid params, bad format. */
+  Correct = "correct",
+  /** Escalate to conductor — systemic issue, human attention needed. */
+  Escalate = "escalate",
+  /** Unrecoverable — session cannot continue in current state. */
+  Fatal = "fatal",
+}
+
+/** Discriminated result type — convention-based in TS, compiler-enforced in Rust (Phase 1). */
+export type SafeResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; code: string; message: string; recovery: RecoveryHint; suggestion?: string };
+
+/** Structured error for agent-facing socket responses. */
+export interface TeamError {
+  code: string;
+  message: string;
+  recoverable: boolean;
+  suggestion?: string;
+}
+
+/** Thrown by setTeamState on invalid state transitions (Phase 0 item #2). */
+export class TransitionError extends Error {
+  constructor(
+    public readonly from: TeamState,
+    public readonly to: TeamState,
+  ) {
+    super(`Invalid state transition: ${from} → ${to}`);
+    this.name = "TransitionError";
+  }
+}
+
+/** Entry in the persistent error audit log (errors.jsonl). */
+export interface ErrorLogEntry {
+  ts: number; // unix ms
+  code: string;
+  message: string;
+  recovery: RecoveryHint;
+  context: string; // function or operation name
+  agent?: string; // affected agent, if any
+  sessionId: string;
+  suggestion?: string;
+}
+
 export interface TeamSession {
   id: string;
   startedAt: number;

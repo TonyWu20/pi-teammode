@@ -15,6 +15,8 @@ import * as path from "node:path";
 import { createServer, type Socket } from "node:net";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig, AgentRole, TeamSession, TeamState } from "./types.ts";
+import { TransitionError, RecoveryHint } from "./types.ts";
+import { logError, classifyError } from "./errors.ts";
 import { buildSystemPrompt } from "./agent-prompt.ts";
 import * as P from "./paths.ts";
 import {
@@ -551,9 +553,9 @@ function parseAndProcess(
 
 function setTeamState(session: TeamSession, state: TeamState): void {
   const prev = session.state;
-  // Validate transition (warn, don't block — backward compat)
+  // Validate transition — block invalid, throw TransitionError (Phase 0 item #2)
   if (prev !== state && !isValidTransition(prev, state)) {
-    console.warn(`teammode: state ${prev} → ${state} is unusual`);
+    throw new TransitionError(prev, state);
   }
   // Persist to config.json first
   try {
@@ -569,8 +571,14 @@ function setTeamState(session: TeamSession, state: TeamState): void {
     // Update in-memory state only after persistence succeeds
     session.state = state;
   } catch (e) {
-    console.error("teammode: setTeamState failed:", e);
-    return; // state unchanged, safe to retry
+    // Log to persistent audit log, then re-throw
+    logError(process.cwd(), session.id, {
+      code: "STATE_PERSIST_FAILED",
+      message: `Failed to persist state ${prev} → ${state}: ${String(e)}`,
+      recovery: RecoveryHint.Retry,
+      context: "setTeamState",
+    });
+    throw e;
   }
   // Update UI status so starship footer reflects current state
   if (conductorCtx) {
@@ -586,7 +594,7 @@ function setTeamState(session: TeamSession, state: TeamState): void {
 }
 
 // ── State machine transition table ────────────────────────
-// Each state lists its allowed next states. Used for validation (warn only).
+// Each state lists its allowed next states. Invalid transitions throw TransitionError.
 const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
   forming: ["active", "stopped"],
   active: ["converged", "waiting_for_user", "executing", "stopped"],
@@ -601,7 +609,10 @@ const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
 
 function isValidTransition(current: TeamState, next: TeamState): boolean {
   const allowed = VALID_TRANSITIONS[current];
-  return allowed ? allowed.includes(next) : true; // unknown states: allow
+  if (!allowed) {
+    throw new TransitionError(current, next); // unknown state: block, don't silently allow
+  }
+  return allowed.includes(next);
 }
 
 /** Set the designated implementer and enter executing state */
@@ -609,22 +620,21 @@ export function setDesignatedImplementer(session: TeamSession, agentName: string
   // Block execution during active consensus transitions.
   // Allow during "verifying" — human may need to designate implementer to fix bugs.
   if (session.state === "summarizing" || session.state === "converged") {
-    console.error("teammode: cannot execute during", session.state);
+    logError(process.cwd(), session.id, {
+      code: "EXECUTE_BLOCKED",
+      message: `Cannot execute during ${session.state}`,
+      recovery: RecoveryHint.Correct,
+      context: "setDesignatedImplementer",
+      agent: agentName,
+      suggestion: "Wait for the current phase to complete, or use /team lock to return to active.",
+    });
     return;
   }
-  try {
-    const cfg = JSON.parse(fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"));
-    cfg.designatedImplementer = agentName;
-    cfg.state = "executing";
-    fs.writeFileSync(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2), "utf-8");
-    // Only after persistence succeeds:
-    session.designatedImplementer = agentName;
-    session.state = "executing";
-  } catch (e) {
-    console.error("teammode: setDesignatedImplementer failed:", e);
-    return; // abort, state unchanged, safe to retry
-  }
-  // Use setTeamState for UI sync + notify + validation
+  // Set in-memory designated implementer before state transition —
+  // setTeamState reads session.designatedImplementer to persist it.
+  session.designatedImplementer = agentName;
+  // setTeamState handles persistence + in-memory state + UI sync + validation.
+  // Throws TransitionError if the transition is invalid (Phase 0 item #2).
   setTeamState(session, "executing");
   // Record in append-only timeline
   appendConsensusEvent(session, {
@@ -654,19 +664,11 @@ export function setDesignatedImplementer(session: TeamSession, agentName: string
 /** Clear the designated implementer and return to active state */
 export function clearDesignatedImplementer(session: TeamSession): void {
   const releasedName = session.designatedImplementer || "Implementer";
-  try {
-    const cfg = JSON.parse(fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"));
-    cfg.designatedImplementer = null;
-    cfg.state = "active";
-    fs.writeFileSync(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2), "utf-8");
-    // Only after persistence succeeds:
-    session.designatedImplementer = null;
-    session.state = "active";
-  } catch (e) {
-    console.error("teammode: clearDesignatedImplementer failed:", e);
-    return; // abort, state unchanged, safe to retry
-  }
-  // Use setTeamState for UI sync + notify + validation
+  // Clear in-memory designated implementer before state transition —
+  // setTeamState reads session.designatedImplementer to persist null.
+  session.designatedImplementer = null;
+  // setTeamState handles persistence + in-memory state + UI sync + validation.
+  // Throws TransitionError if the transition is invalid (Phase 0 item #2).
   setTeamState(session, "active");
   // Record in append-only timeline
   appendConsensusEvent(session, {
@@ -830,11 +832,8 @@ function proposeSpawnInternal(
 }
 
 function checkConsensus(session: TeamSession): void {
-  // State guard: only check consensus in active state
-  // (handles Option C mutual exclusion + recordVoteInternal guard)
-  if (session.state !== "active") return;
-
-  // Auto-recover from stuck "summarizing" state (summary never written)
+  // Auto-recover from stuck "summarizing" state (summary never written).
+  // Must be checked BEFORE the active-only guard.
   if (session.state === "summarizing") {
     const events = readConsensusEvents(session);
     const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
@@ -862,6 +861,25 @@ function checkConsensus(session: TeamSession): void {
     }
   }
 
+  // State guard: only check consensus in active state.
+  // Exception: during "verifying", allow needs_discussion votes as escape hatch (Phase 0 item #9).
+  if (session.state === "verifying") {
+    const round = getCurrentRound(session);
+    const votes = getRoundVotes(session, round);
+    const needsDiscussion = votes.filter((v) => v.vote === "needs_discussion");
+    if (needsDiscussion.length > 0) {
+      // Escape hatch: agents disagree during verification — revert to active.
+      setTeamState(session, "active");
+      updateWhiteboardStatus(session, `Active (verification aborted — ${needsDiscussion.length} dissenting vote(s))`);
+      broadcastToAll(session, "conductor",
+        `Verification aborted: ${needsDiscussion.map((v) => v.agent).join(", ")} voted needs_discussion. Resuming discussion.`
+      );
+      if (conductorCtx) {
+        conductorCtx.ui.notify(`🔄 Verification aborted — dissenting votes. Resuming discussion.`, "info");
+      }
+    }
+    return;
+  }
   if (session.state !== "active") return;
 
   const round = getCurrentRound(session);
@@ -984,7 +1002,28 @@ function checkVerificationComplete(session: TeamSession): void {
   const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
   if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
   const summaryRound = lastConsensus.round;
-  const summaryContent = readFile(session, `summary-${summaryRound}.md`);
+
+  // Phase 0 item #10: auto-recover if stuck in verifying > 5 min without summary file.
+  const summaryFile = `summary-${summaryRound}.md`;
+  const summaryExists = fs.existsSync(path.join(session.whiteboardDir, summaryFile));
+  if (!summaryExists) {
+    const elapsed = Date.now() - lastConsensus.ts;
+    if (elapsed > 300_000) { // 5 minutes
+      setTeamState(session, "active");
+      updateWhiteboardStatus(session, `Active (verification timed out after ${Math.round(elapsed / 1000)}s — no summary file)`);
+      writeInbox(session, session.agents[0].name, {
+        from: "conductor",
+        text: `⏰ Verification timed out after ${Math.round(elapsed / 60000)} min. The summary file \`summary-${summaryRound}.md\` was never written. Resuming discussion.`,
+        timestamp: new Date().toISOString(), read: false,
+      });
+      if (conductorCtx) {
+        conductorCtx.ui.notify(`⏰ Verification timed out — summary-${summaryRound}.md not found. Resuming.`, "warn");
+      }
+    }
+    return;
+  }
+
+  const summaryContent = readFile(session, summaryFile);
   if (!summaryContent) return;
 
   // Parse structured heading format (M1): ### Verification: {AgentName} APPROVED|REVISION_NEEDED

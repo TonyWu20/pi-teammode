@@ -78,6 +78,11 @@ export function configPath(cwd: string, sessionId: string): string {
   return path.join(sessionDir(cwd, sessionId), "config.json");
 }
 
+/** Persistent error audit log (append-only JSONL) */
+export function errorsJsonlPath(cwd: string, sessionId: string): string {
+  return path.join(sessionDir(cwd, sessionId), "errors.jsonl");
+}
+
 /** Agent PID file — track process for cleanup */
 export function pidPath(
   cwd: string,
