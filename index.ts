@@ -735,8 +735,15 @@ function setupAgent(
       const entries: any[] = sm.getEntries();
       if (!Array.isArray(entries)) return false;
 
-      // During verifying state, only team_summary_write satisfies the nudge
-      const requiredTool = state === "verifying" ? "team_summary_write" : null;
+      // Per-state nudge tool configuration — no null defaults
+      // verifying: only team_summary_write counts
+      // active: any team tool EXCEPT team_silent
+      // waiting states (converged/summarizing/executing/complete): any team tool
+      const toolCfg = state === "verifying"
+        ? { require: new Set(["team_summary_write"]) }
+        : state === "active"
+        ? { exclude: new Set(["team_silent"]) }
+        : { exclude: new Set<string>() };
 
       // 1. Find the most recent trigger (📬 inbox or ⚙️ nudge)
       let triggerIndex = -1;
@@ -761,7 +768,7 @@ function setupAgent(
         const msg = entry.message;
         if (!msg || msg.role !== "assistant") continue;
         hasAssistantAfter = true;
-        if (entryHasTeamToolCall(msg, requiredTool)) {
+        if (entryHasTeamToolCall(msg, toolCfg)) {
           return false; // Agent used the required tool — resolved
         }
       }
@@ -788,16 +795,17 @@ function setupAgent(
     return "";
   }
 
-  /** Check if an assistant message contains a team-tool usage. Matches by tool name regardless of block type. */
-  function entryHasTeamToolCall(msg: any, requiredTool?: string | null): boolean {
+  /** Check if an assistant message contains a team-tool usage that satisfies the nudge.
+   *  toolCfg.require: only these tools count. toolCfg.exclude: these tools do NOT count. */
+  function entryHasTeamToolCall(msg: any, toolCfg: { require?: Set<string>; exclude: Set<string> }): boolean {
     const content = msg.content;
     if (!content) return false;
     const blocks = Array.isArray(content) ? content : [content];
     return blocks.some((b: any) => {
       // Match by tool name — block type strings vary across pi versions ("ToolCall", "tool_call", "tool_use", etc.)
       const toolName = b.toolName || b.name || b.tool || "";
-      if (requiredTool) return toolName === requiredTool;
-      return TEAM_TOOL_NAMES.has(toolName);
+      if (toolCfg.require) return toolCfg.require.has(toolName);
+      return TEAM_TOOL_NAMES.has(toolName) && !toolCfg.exclude.has(toolName);
     });
   }
 
@@ -817,10 +825,10 @@ function setupAgent(
 
 function setupConductor(pi: ExtensionAPI): void {
   pi.registerCommand("team", {
-    description: "Team mode: start, status, inject, execute, release, stop, resume, list",
+    description: "Team mode: start, status, inject, execute, lock, stop, resume, list",
     handler: async (args, ctx) => {
       if (!args?.trim()) {
-        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | release | stop | resume <id> | list", "info");
+        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> | list", "info");
         return;
       }
 
@@ -1017,9 +1025,9 @@ function setupConductor(pi: ExtensionAPI): void {
           const sessions = listSessions();
           if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
           const session = sessions[0];
-          // Reconcile: match setDesignatedImplementer() — allow only active and verifying
-          if (session.state !== "active" && session.state !== "verifying") {
-            ctx.ui.notify(`Cannot execute in state "${session.state}". Need active or verifying.`, "error");
+          // Reconcile: match setDesignatedImplementer() — allow active, verifying, and complete
+          if (session.state !== "active" && session.state !== "verifying" && session.state !== "complete") {
+            ctx.ui.notify(`Cannot execute in state "${session.state}". Need active, verifying, or complete.`, "error");
             return;
           }
           const agent = session.agents.find((a: any) => a.name === agentName);
@@ -1033,6 +1041,7 @@ function setupConductor(pi: ExtensionAPI): void {
           return;
         }
 
+        case "lock":
         case "release":
         case "unlock": {
           const { listSessions, clearDesignatedImplementer } = await import("./team-manager.ts");
@@ -1045,7 +1054,7 @@ function setupConductor(pi: ExtensionAPI): void {
         }
 
         default:
-          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, release, unlock", "error");
+          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock, release, unlock", "error");
       }
     },
   });

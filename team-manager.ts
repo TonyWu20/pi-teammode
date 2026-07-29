@@ -670,7 +670,7 @@ export function clearDesignatedImplementer(session: TeamSession): void {
   for (const agent of session.agents) {
     writeInbox(session, agent.name, {
       from: "conductor",
-      text: `🔓 ${releasedName} released. Execution phase ended — back to discussion.`,
+      text: `🔒 ${releasedName} released. Execution phase ended — back to discussion.`,
       timestamp: now,
       read: false,
     });

@@ -4,6 +4,26 @@ Recurring parse/runtime errors and their root causes. Add new entries at the top
 
 ---
 
+## FP-003: False deadlock — extension tool invisible in function list
+
+**Symptom:** Agent repeatedly reports a tool is "unavailable" or "not registered" and refuses to use it, creating an infinite nudge loop. Other agents can use the same tool successfully.
+
+**Example:**
+- Agent: "team_summary_write is registered but not available in my tool list"
+- But other agent calls it and succeeds
+- Nudge scanner requires the tool → agent can't satisfy → infinite loop
+
+**Root cause:** Extension-registered tools (via `pi.registerTool()`) are callable but do NOT appear in the agent's static function definition block. The agent concludes the tool is unavailable when it simply needs the correct parameters.
+
+**Fix:**
+1. Always try calling the tool with the documented signature before concluding it's unavailable
+2. Use validation errors as proof the tool exists — they show the tool is registered but parameters are wrong
+3. When adding a new team tool, ensure the nudge message includes the full call signature, not just the name
+
+**Detection:** If an agent claims a tool is unavailable, have another agent call it. If it works for one agent, it works for all (same extension code via symlink).
+
+---
+
 ## FP-002: Unescaped backticks in template literals
 
 **Symptom:** `ParseError: Missing semicolon` at a line inside what looks like valid JSX/markdown.
