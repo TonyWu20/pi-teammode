@@ -270,6 +270,7 @@ function setupAgent(
             op: "whiteboard_write",
             section: params.section,
             content: params.content,
+            agent: agentName,
           },
           signal,
         );

@@ -72,6 +72,9 @@ const AGENT_NAMES = [
   "Zeta", "Eta", "Theta", "Iota", "Kappa",
 ];
 
+// Track which agent most recently wrote each file (for notifications)
+const fileAuthorMap = new Map<string, string>();
+
 function classifyAgents(count: number): AgentConfig[] {
   const agents: AgentConfig[] = [];
   const roleCycle: AgentRole[] = ["thinker", "critic", "executor"];
@@ -436,11 +439,15 @@ async function handleChanges(
   // Determine author from the changed file
   let author = "Someone";
   for (const file of changedFiles) {
+    const fullPath = path.join(session.whiteboardDir, file);
+    if (fileAuthorMap.has(fullPath)) {
+      author = fileAuthorMap.get(fullPath)!;
+      fileAuthorMap.delete(fullPath);
+      break;
+    }
     if (file.startsWith("topics/")) {
       const content = readFile(session, file);
-      // Human guidance format: **Author**: Name
       let m = content.match(/\*\*Author\*\*:\s*(.+)/);
-      // Agent topic format: ## [AgentName] or # [AgentName] Title
       if (!m) m = content.match(/^#{1,2}\s*\[([^\]]+)\]/m);
       if (m) { author = m[1]; break; }
     }
@@ -1363,6 +1370,7 @@ async function handleWriteOp(
     return { ok: false, error: "content is required and must be a string" };
   }
   await writeFileSerialized(target, content);
+  if (msg.agent) fileAuthorMap.set(target, msg.agent);
   return { ok: true };
 }
 
