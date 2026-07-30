@@ -1189,6 +1189,7 @@ function updateFooter(pi: ExtensionAPI, ctx: ExtensionContext): void {
           } catch { /* best effort: stale marker */ }
         }
       } catch { /* skip corrupt config in footer */ }
+    }
   }
   ctx.ui.setStatus("teammode", undefined);
 }
