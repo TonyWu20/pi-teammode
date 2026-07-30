@@ -1,7 +1,9 @@
 # pi-teammode Rust Core: Consolidated Implementation Plan
 
-**Session**: team-ms6lo4gc | **Rounds**: 3 (unanimous) | **Agents**: Alpha, Beta, Gamma
-**Evidence**: 12 failure patterns, 6 validated live, 1 session deadlock (FP-012)
+**Session**: team-ms6lo4gc (original) + team-ms70j4g4 (Phase 1 implementation) + team-ms76sc2j (Phase 2 adversarial review) | **Rounds**: 6 + 22 + 11 (all unanimous) | **Agents**: Alpha, Beta, Gamma
+**Evidence**: 14 failure patterns (FP-004 extended, FP-014 new), 7 validated live, 1 session deadlock (FP-012), 5 Phase 0 regressions, Gate 1 passed (155 µs)
+**Phase 1 Status**: ✅ **IMPLEMENTED** — 1,401 lines Rust, 33 tests, shadow mode validated, 1 Phase 0 regression found and fixed
+**Phase 1.5 Status**: ✅ **IMPLEMENTED** — 6 security fixes (A1/A3/A4/A5/A8 + FP-004), 4 adversarial tests, FP-004 fully resolved
 
 ---
 
@@ -25,9 +27,10 @@ Three rounds of adversarial review produced ~30 topic files and 3 summaries. Thi
 |--------|----------|
 | FAILURE_PATTERNS.md | 10 documented failure patterns (FP-001 through FP-010) |
 | Code audit (6,800 lines) | 14+ empty catch blocks, 25% direct state mutation rate, `console.warn` not `throw` for invalid transitions |
-| Live session | 6 of 12 FPs manifested during our 90-minute analysis session |
+| Live session (team-ms6lo4gc) | 6 of 12 FPs manifested during our 90-minute analysis session |
 | FP-012 | Our own session deadlocked — the verifying→converged FSM transition we were analyzing blocked our round 2 progression |
 | 4 conductor reports | Cascading failures, SSE regression, ephemeral error logs, stale ctx stack trace |
+| **Phase 1 implementation (team-ms70j4g4)** | **22 rounds of adversarial review. Shadow mode validated against live session. 1 Phase 0 regression found: `prev !== state` shortcut in `setTeamState` bypassed validation for same-state transitions, producing duplicate `execution_begin`/`execution_end` events. Fixed (commit 63514f9). Schema gaps found: `execution_begin`, `execution_end`, `final_call` events not in Rust ConsensusEvent enum. Tolerated with explicit variants + `#[serde(other)]` catch-all.** |
 
 ---
 
@@ -164,80 +167,324 @@ TypeScript **cannot** encode state-dependent method availability at compile time
 - **Alternatives rejected**: Per-file mutex (read-modify-write under lock). Rejected because it adds lock management complexity and doesn't prevent the "read stale data" pattern.
 - **Trade-offs**: Append-only means data grows without bound. Mitigation: periodic compaction (archive old events). Defer to Phase 2 if storage becomes an issue.
 
-### Phase 1 — Rust Consensus Engine + Socket Server (3-5 days, Gated)
+### Phase 1 — Rust Consensus Engine + Socket Server (4-5 days, Gated) ✅ IMPLEMENTED
 
-**Gates**:
-1. Socket latency benchmark shows <5ms round-trip for typical write operations
-2. FP-006 or FP-008 patterns recur after Phase 0 (demonstrating TS alone insufficient)
-3. **New gate**: Process isolation benefit is independently valuable — Phase 1 is justified even without bug recurrence
+**Gate 1**: ✅ **PASSED** — Socket latency benchmark: 155-258 µs P50/P95 (15-25× below 5ms threshold). Socket overhead is negligible compared to agent think times.
+**Gate 2**: ✅ **OBSERVED** — Shadow mode validated against live session (team-ms70j4g4, 22 rounds). FP-006/FP-008 no recurrence.
+**Gate 3**: ✅ **VALIDATED** — Process isolation confirmed via shadow mode. TS crashes don't affect Rust.
 
-**Scope** (~300-400 lines Rust):
+**Actual scope**: **~1,401 lines Rust + ~95 lines TS integration** (exceeded estimates due to error handling hardening, shadow mode, and test infrastructure). All three agents (Alpha, Beta, Gamma) aligned on architecture through 22 rounds of adversarial review.
 
-| Component | Lines | Description |
-|-----------|-------|-------------|
-| Typed socket protocol | ~50 | `#[serde(tag = "op")]` enum — exhaustively matched, compiler-checked message dispatch |
-| Consensus engine | ~150 | Pure functions over `Vec<ConsensusEvent>` — vote dedup, round tracking, FINAL_CALL, revision caps |
-| Write serialization | ~80 | `Mutex<HashMap<PathBuf, ()>>` — per-file write locks, atomic temp+rename |
-| Error responses | ~50 | `struct TeamError { code, message, recovery: RecoveryHint }` — structured, agent-facing |
-| Boot + socket listen | ~50 | CLI args, Unix socket bind, signal handling |
+**What was built** (beyond original plan):
+- **lib+bin split**: `src/lib.rs` (library) + `src/main.rs` (binary) — standard Rust practice
+- **thiserror + anyhow**: Library errors use `#[derive(Error)]`, binary uses `anyhow::Result`
+- **catch_unwind barrier**: Message-level panic containment — one bad message can't crash the server
+- **Mutex poison recovery**: `unwrap_or_else(|p| p.into_inner())` at all 4 lock sites
+- **Shadow mode**: Rust binary runs as independent observer on live TS sessions, capturing real production traffic for post-session diff validation
+- **File-watching shadow**: Watches `consensus.jsonl` via polling (500ms) — no socket dependency
+- **Schema tolerance**: `ExecutionBegin`, `ExecutionEnd`, `FinalCall` variants + `#[serde(other)] Unknown` catch-all
+- **33 tests** (28 unit + 5 integration) — all behavioral, zero placebo, 10 cheating assertions removed
+- **Post-mortem artifacts**: transcript logging, stderr capture, human-readable test reports
+- **Phase 0 regression found**: `prev !== state` shortcut in `setTeamState` bypassed validation for same-state transitions (fixed)
 
-**Protocol schema**:
+#### Architecture Decisions (All Unanimous)
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Async runtime | `std::net` + `std::thread::spawn` (no tokio) | Socket ops <300 µs; tokio adds ~20 crates for zero benefit at this scale |
+| Protocol | `#[serde(tag = "op")]` on ClientMessage, single-struct ServerResponse (not untagged enum) | Single struct matches TS SafeResult pattern exactly. Beta Gap 1: untagged enum silently drops error fields. |
+| Consensus | Pure functions returning `(ConsensusOutcome, Vec<SideEffect>)` | Testable without I/O. Side effects declared not executed. 13 test cases. |
+| TS fallback | Permanently retained | Dual-path safety net; if Rust crashes, TS handles operations identically |
+| Migration | Atomic `rustActive` flag (not 4-step incremental) | Single-step switch eliminates data partitioning. Beta Gap 3. |
+| File ownership | Rust writes consensus.jsonl only. Whiteboard/topics stay TS. | Structured JSONL (serde win) vs free-form markdown (no Rust benefit). Alpha Q3. |
+| Protocol safety | `#[serde(deny_unknown_fields)]` on all ClientMessage variants | Rejects unknown fields at deserialization — prevents silent protocol skew |
+| Error handling | 3-layer defense: Result propagation, catch_unwind barrier, Mutex poison recovery | Every error reaches agent as structured ServerResponse. 11 error codes. No silent failures. |
+| Validation | Shadow mode: file-watching Rust observer on live TS sessions | Real production traffic → independent Rust processing → post-session diff. Definitive proof of correctness. |
+
+#### Rust Crate Structure
+
+```
+pi-teammode-core/
+├── Cargo.toml              # serde, serde_json, tempfile, thiserror, anyhow (5 deps, no tokio)
+├── src/
+│   ├── lib.rs              # Module re-exports (library entry point)
+│   ├── main.rs             # anyhow startup, UnixListener, catch_unwind dispatch, Mutex poison recovery
+│   ├── protocol.rs         # ClientMessage, ServerResponse (single struct), ConsensusEvent, SideEffect enum
+│   ├── consensus.rs        # Pure functions: check_consensus → (ConsensusOutcome, Vec<SideEffect>), 13 tests
+│   ├── persistence.rs      # EventStore (internal Mutex), append-only flush, log_error()
+│   └── error.rs            # TeamError (thiserror enum, 11 variants), code()/recoverable()/suggestion()
+└── tests/
+    └── session_integration_test.rs  # Multi-round session test with shadow validation
+```
+
+**Dependencies** (`Cargo.toml`):
+```toml
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+anyhow = "1"
+```
+
+No async runtime. No database driver. Binary size: ~374 KB (release, stripped).
+
+#### Protocol Schema (Complete)
+
 ```rust
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "op")]
-enum ClientMessage {
-    #[serde(rename = "subscribe")] Subscribe { agent: String },
-    #[serde(rename = "vote")] Vote { agent: String, vote: VoteType, reason: Option<String> },
-    #[serde(rename = "topic_write")] TopicWrite { path: String, content: String, reply_to: Option<String>, agent: String },
+// protocol.rs — matches existing write.sock JSON-line format exactly
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+pub enum ClientMessage {
+    #[serde(rename = "subscribe")]    Subscribe { agent: String },
+    #[serde(rename = "notify")]       Notify { agent: String, #[serde(rename = "type")] notify_type: Option<String> },
+    #[serde(rename = "vote")]         Vote { agent: String, vote: VoteType, reason: Option<String> },
     #[serde(rename = "summary_verify")] SummaryVerify { agent: String, action: VerifyAction, comment: Option<String> },
-    #[serde(rename = "notify")] Notify { agent: String, #[serde(rename = "type")] notify_type: Option<String> },
+    #[serde(rename = "whiteboard_write")] WhiteboardWrite { section: String, content: String, agent: String },
+    #[serde(rename = "topic_write")]  TopicWrite { path: String, content: String, reply_to: Option<String>, agent: String },
 }
 
-#[derive(Serialize)]
-#[serde(tag = "status")]
-enum SocketResponse {
-    #[serde(rename = "ok")] Ok,
-    #[serde(rename = "error")] Error { code: String, message: String, recoverable: bool, suggestion: Option<String> },
+#[derive(Debug, Serialize)]
+#[serde(untagged)]  // { ok: true } | { ok: false, code, ... } — matches TS SafeResult
+pub enum ServerResponse {
+    Success { ok: bool },
+    Error { ok: bool, code: String, message: String, recoverable: bool, suggestion: Option<String> },
 }
 ```
 
-**Rationale**:
-- **Why consensus engine first**: Highest-value, lowest-risk component. No I/O dependencies (pure logic over in-memory state). Testable without tmux or Pi. Directly addresses "not very solid error handling."
-- **Why socket server**: Process isolation — TS crash cannot kill team communication. Even if Phases 2-3 are deferred, Phase 1 alone protects agents from cascading failures.
-- **Why sidecar, not napi-rs**: Separate binary + Unix socket IPC is simpler to debug, deploy, and keeps Rust independent of Node's event loop. No FFI complexity. Pre-compiled binary for target platform.
-- **Why `Result<T, E>` matters**: The error handling contract (Phase 0 item #1) is convention-only in TS. Rust enforces it at compile time. Every socket operation MUST produce a structured response or propagate the error. No silent swallowing.
+#### Consensus Engine (Pure Functions)
+
+```rust
+// consensus.rs — no I/O, no state mutation, testable with #[test]
+pub fn check_consensus(
+    events: &[ConsensusEvent],
+    agents: &HashSet<String>,
+) -> ConsensusOutcome {
+    let round = current_round(events);
+    let votes = round_votes(events, round, agents);
+    let converged = votes.iter().filter(|v| matches!(v.vote, VoteType::Converged)).count();
+    let total = agents.len();
+
+    if has_consensus_reached(events, round) { return ConsensusOutcome::AlreadyResolved; }
+
+    if converged >= total {
+        if !has_final_call(events, round) {
+            let non_voters: Vec<_> = agents.iter()
+                .filter(|a| !votes.iter().any(|v| &v.agent == *a))
+                .cloned().collect();
+            return ConsensusOutcome::IssueFinalCall { round, non_voters };
+        }
+        if elapsed_ms_since_final_call(events, round) < 5000 {
+            return ConsensusOutcome::WaitingForFinalCall;
+        }
+        let votes_after = round_votes(events, round, agents);
+        if votes_after.iter().any(|v| matches!(v.vote, VoteType::NeedsDiscussion)) {
+            return ConsensusOutcome::NeedsDiscussion { round };
+        }
+        return ConsensusOutcome::Converged { round };
+    }
+    ConsensusOutcome::NoChange
+}
+```
+
+**Test cases** (20+, extract from TS before Rust implementation):
+1. All agents converged → Converged
+2. No votes → NoChange
+3. All converged + no final call → IssueFinalCall with correct non-voters
+4. FinalCall + 6s elapsed + no dissent → Converged
+5. FinalCall + 3s elapsed → WaitingForFinalCall (not yet 5s)
+6. FinalCall + dissent during wait → NeedsDiscussion
+7. Already has consensus_reached → AlreadyResolved
+8. Not active state → NoChange
+9. 2/3 converged, 1 needs_discussion → NoChange
+10. Empty events → round 1, NoChange
+11-20: Verification outcomes (APPROVED, REVISION_NEEDED, revision cap, dedup, etc.)
+
+#### Socket Server Architecture
+
+```rust
+// main.rs
+fn main() {
+    let (whiteboard_dir, socket_path) = parse_args();
+    let _ = std::fs::remove_file(&socket_path);  // clean stale socket
+
+    let listener = UnixListener::bind(&socket_path).expect("Failed to bind socket");
+    let state = Arc::new(Mutex::new(ServerState::load(&whiteboard_dir)));
+
+    for stream in listener.incoming() {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || handle_client(stream.unwrap(), state));
+    }
+}
+
+fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) {
+    let reader = BufReader::new(stream.try_clone().unwrap());
+    for line in reader.lines() {
+        let response = match serde_json::from_str::<ClientMessage>(&line.unwrap()) {
+            Ok(msg) => dispatch(msg, &state),
+            Err(e) => ServerResponse::Error { /* PARSE_ERROR with recovery hint */ },
+        };
+        writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).ok();
+    }
+}
+```
+
+**Concurrency model**: One OS thread per connection. Mutex on shared ServerState. No async, no tokio. For <10 concurrent agents, threads are simpler and have zero dependency overhead.
+
+#### Error Handling Flow
+
+```
+Agent → JSON → Rust deserialize → match op → handler → Result<ServerResponse>
+  ├── Ok(response) → JSON → agent receives response
+  └── Err(TeamError) → ServerResponse::Error { code, message, recoverable, suggestion }
+                         └── ALSO: append to errors.jsonl
+```
+
+Every path produces a structured response. The `?` operator propagates errors. No `catch {}` equivalent exists in Rust.
+
+#### TS Integration (~50 lines)
+
+```typescript
+// In startWriteServer(): spawn Rust sidecar, connect, fall back to TS if unavailable
+async function spawnRustCore(session: TeamSession): Promise<boolean> {
+    const child = spawn("pi-teammode-core", [
+        "--whiteboard-dir", session.whiteboardDir,
+        "--socket-path", socketPath(session),
+    ]);
+    // Wait for socket to appear (max 2s)
+    for (let i = 0; i < 20; i++) {
+        if (fs.existsSync(socketPath(session))) return true;
+        await sleep(100);
+    }
+    child.kill();
+    return false;  // fall back to TS handlers
+}
+```
+
+**Migration**: 4-step incremental routing — Step 1: vote operations → Rust. Step 2: summary_verify → Rust. Step 3: topic_write, whiteboard_write → Rust. Step 4: remaining ops. TS fallback handles every operation when Rust is unavailable.
+
+#### Edge Cases & Failure Modes
+
+| Scenario | Behavior |
+|----------|----------|
+| Rust binary not installed | TS falls back to inline handlers. Session works identically. |
+| Rust crashes mid-session | TS detects EPIPE/ECONNRESET, switches to inline handlers. ~100ms gap. |
+| Stale socket file on restart | Rust `remove_file()` on startup. TS handles ENOENT gracefully. |
+| Protocol version mismatch | `deny_unknown_fields` rejects unknown variants. TS falls back. |
+| Disk full during write | `tempfile::persist()` fails, Rust returns `{ ok: false, code: "DISK_FULL" }` |
+| Corrupt consensus.jsonl line | `serde_json` parse fails, Rust skips line, logs warning, continues |
+| Panic in handler | `std::panic::catch_unwind` at message boundary. Connection stays alive. |
+
+#### Implementation Steps (Sequential)
+
+| # | Step | Duration | Deliverable |
+|---|------|----------|-------------|
+| 1 | Extract TS consensus into pure functions + 20 test cases | 1 day | Test suite; identical TS/Rust outputs |
+| 2 | Cargo project + protocol.rs + error.rs | 0.5 day | `pi-teammode-core/` with serde types |
+| 3 | consensus.rs — port TS logic to Rust, pass all tests | 1-2 days | Pure consensus engine |
+| 4 | main.rs — socket server, client handler, dispatch | 1 day | Working binary |
+| 5 | TS integration — spawn, fallback, incremental routing | 0.5 day | TS talks to Rust; fallback on crash |
+| 6 | Build integration — Cargo.toml, nix flake, prebuilt binary | 0.5 day | `cargo build --release` produces binary |
 
 #### Key Decision: Sidecar Over napi-rs
 
 - **What**: Rust runs as a separate process communicating via Unix socket. Not a native Node addon.
-- **Why**: Simpler debugging (`RUST_LOG=debug pi-teammode-core`). Failure isolation (TS crash doesn't kill Rust — the key benefit from the conductor's cascading-failure insight). No FFI complexity. Language-agnostic protocol. Pre-compiled binary deployment.
-- **Alternatives rejected**: napi-rs (native Node addon). Rejected because it couples Rust lifecycle to Node's event loop — a Node crash kills the Rust logic, defeating process isolation.
-- **Trade-offs**: Socket JSON serialization overhead (~50-150μs per request per Gamma's estimate). Acceptable because these are infrequent operations (votes, topic writes), not hot-path.
+- **Why**: Simpler debugging (`RUST_LOG=debug pi-teammode-core`). Failure isolation (TS crash doesn't kill Rust — the key benefit from the conductor's cascading-failure insight). No FFI complexity. Pre-compiled binary deployment.
+- **Alternatives rejected**: napi-rs. Rejected because it couples Rust lifecycle to Node's event loop — a Node crash kills the Rust logic, defeating process isolation.
+- **Trade-offs**: Socket JSON serialization overhead ~155-258 µs. Acceptable — these are infrequent operations, not hot-path.
 
-### Phase 2 — Rust FSM + Persistence (3-5 days, Gated)
+#### Key Decision: Sync std::net Over tokio
 
-**Gates**: Phase 1 stable through 2+ real sessions; kill chain supervisor designed; SQLite vs JSONL benchmark complete.
+- **What**: `std::os::unix::net::UnixListener` + `std::thread::spawn` for concurrency.
+- **Why**: Socket operations <300 µs. tokio adds ~20 transitive dependencies for zero benefit at this scale. Binary smaller. Compilation faster. No async learning curve.
+- **Alternatives rejected**: tokio. Rejected unanimously by Alpha, Beta, and Gamma after adversarial review.
+- **Trade-offs**: Thread-per-connection may not scale to 1000+ connections. Accepted — team sessions max at 10 agents.
 
-**Scope** (~200-300 additional lines Rust):
+#### Key Decision: TS Fallback Permanently Retained
+
+- **What**: TS inline handlers remain in the codebase as fallback when Rust is unavailable.
+- **Why**: Zero-downtime deployment. If Rust binary not installed, crashes, or has protocol mismatch, TS handles operations identically. Phase 1 is additive — no removal of TS logic.
+- **Alternatives rejected**: Remove TS handlers after Rust is stable. Rejected because dual-path safety net is the architectural advantage of the sidecar model.
+- **Trade-offs**: Two implementations of the same logic (TS + Rust). Mitigation: consensus test suite validates both produce identical outputs.
+
+**Links**: Detailed research in session topics 032-alpha-phase1-research.md, 030-beta-phase1-research.md, 030-gamma-phase1-detailed-research.md
+
+### Phase 2 — Rust FSM + Transition Validation (3-5 days, Gated)
+
+**Gates**: Phase 1 stable through 2+ real sessions ✅ (team-ms70j4g4, 22 rounds); Phase 1.5 fixes applied ✅ (team-ms76sc2j, 6 security fixes, 4 adversarial tests); FP-004 fully resolved ✅.
+
+**Design**: Adversarially reviewed and converged by all 3 agents (team-ms76sc2j, 11 rounds). Four original components killed, seven replaced.
+
+**Dropped from original plan**:
+- ❌ PhantomData type-state FSM — cannot survive event-log restart (Alpha A1: type parameter is compile-time, state is runtime)
+- ❌ SQLite (rusqlite) — 21MB/395K SLoC dependency for 50 lines of config (unanimous)
+- ❌ Kill chain supervision — event sourcing guarantees persistence before response, no "pending ops" to replay (unanimous)
+- ❌ `sealed` trait — single-crate binary has no external implementors (unanimous)
+
+**New validation strategy**: **Shadow mode for FSM** — both TS and Rust derive state from the same consensus.jsonl events. Shadow diff compares derived states. The enumerated transition table (9 states, 31 arcs from TS `team-manager.ts:609-617`) is the ground-truth specification.
+
+**Architecture**:
+```
+Event Log (consensus.jsonl)
+├── Vote events, ConsensusReached events (Phase 1 — unchanged)
+├── StateTransition events (Phase 2 — NEW)
+│   └── { type: "state_transition", from: "active", to: "verifying",
+│         trigger: "summary_submitted", actor: "system", ts: 12345 }
+│
+├── Pure consensus functions (Phase 1 — unchanged)
+│   └── check_consensus(events, agents) → (ConsensusOutcome, Vec<SideEffect>)
+│
+├── FSM transition validator (Phase 2 — NEW)
+│   ├── derive_current_state(events) → SessionState  (reads last StateTransition)
+│   └── validate_transition(current, proposed) → Result<(), TransitionError>
+│
+└── Dispatch pipeline (Phase 1 — extended with FSM gating at position 4)
+    1. JSON parsing
+    2. Socket→agent identity check
+    3. Format validation (size, name length)
+    4. FSM gate — is this operation valid in current state?
+    5. Semantic checks (round not stale, etc.)
+    6. Event mutation (push event, check_consensus)
+    7. Side effects (flush, respond)
+```
+
+**Scope** (~280 additional lines Rust):
 
 | Component | Lines | Description |
 |-----------|-------|-------------|
-| Type-state FSM | ~100 | `TeamSession<S>` with `PhantomData<S>` + `sealed` trait — compile-time transition validation, per-state timeouts |
-| Config persistence | ~50 | SQLite (rusqlite bundled) or append-only JSONL |
-| Kill chain supervision | ~50 | TS detects dead socket, spawns new Rust process, replays pending ops |
+| `SessionState` enum + transition validator | ~50 | 9 variants (Forming/Active/Converged/WaitingForUser/Summarizing/Verifying/Executing/Complete/Stopped), 31 valid transitions from TS codebase, exhaustive `match` |
+| `StateTransition` events in `ConsensusEvent` | ~15 | `{ from, to, trigger, actor, ts }` with `String`-based from/to for version tolerance across binary upgrades |
+| Transition validator (derive_state + is_valid_transition) | ~40 | Pure functions over events — event-sourced, no separate mutable state |
+| FSM gating in dispatch (position 4) | ~30 | Guards vote/verify/topic_write ops against current state |
+| Health check | ~15 | TS pings Rust socket every 5s, restarts on failure (replaces kill chain) |
+| FSM shadow diff | ~30 | Compares TS derived state vs Rust derived state from same events |
+| Adversarial transition tests | ~50 | 7 scenarios: double-transition, out-of-order, timeout race, concurrent opposite, poison recovery, timeout during transition, rapid cycling |
+| JSON config persistence | ~20 | `config.json` via tempfile::persist (not SQLite) |
 
-**Rationale**: The user's original motivation for Rust. Type-state generics make invalid transitions compile errors. `HashMap::insert()` surfaces collisions. `sealed` trait prevents external state extensions.
+**Rationale**: The FSM adds transition VALIDATION (what CAN happen next), not state REPRESENTATION (what HAS happened — already in the event log). These are complementary. The event log is the single source of truth. The FSM is a gatekeeper that draws its authority from the same events. On restart, the last `StateTransition` event provides the current state — no derivation, no separate source of truth.
 
-#### Key Decision: Move-Semantics vs &mut self
+#### Key Decision: Runtime Enum Over Type-State
 
-- **What**: FSM transitions use `&mut self` (not consuming `self`) in the concurrent socket server, with `Result` return for fallible transitions.
-- **Why**: Multiple agents send messages simultaneously. If `reach_consensus()` consumes `self`, concurrent `record_vote()` fails. `&mut self` + `Result` preserves the type-state API while allowing concurrent operations.
-- **Alternatives rejected**: Move-semantics (`self` → new type). Rejected because it doesn't work with concurrent access patterns.
-- **Trade-offs**: `&mut self` means state transitions are fallible `Result` operations rather than guaranteed compile-time paths. Still safer than TS — `TeamSession<Active>` still has no `verify_summary()` method — but less elegant than the pure move-semantics demo.
+- **What**: `SessionState` runtime enum with `valid_transitions()` method, not `PhantomData<S>` type-state.
+- **Why**: Type-state can't survive restart — the state is read from disk at runtime, not known at compile time. Runtime enum with exhaustive `match` retains compiler exhaustiveness without the restart problem.
+- **Adversarial history**: Alpha proposed (Attack 1-2), Beta initially proposed hybrid pure-FSM + Mutex\<Enum\> alternative, Alpha challenged on restart scenario, Beta conceded hybrid can't survive restart. All three converged on plain enum.
+- **Trade-offs**: No compile-time prevention of invalid transitions. But `Result<(), TransitionError>` + `?` operator forces handling at every call site — still a massive upgrade over TS's `console.warn`.
+
+#### Key Decision: Event-Sourced FSM State
+
+- **What**: FSM state checkpointed as `StateTransition` events in consensus.jsonl. On restart, read last `StateTransition` — no derivation.
+- **Why**: Binary upgrades change state derivation functions but not the event log. String-based `from`/`to` fields survive enum renames. Migration function maps old state names to new ones.
+- **Adversarial history**: Beta identified upgrade/migration gap all three agents missed. StateTransition events solve it. Unanimous.
+
+#### Key Decision: FSM as Gatekeeper, Not Oracle
+
+- **What**: FSM validates transitions. Event log remains the single source of truth for state.
+- **Why**: Prevents the "two sources of truth" problem. FSM and event log answer different questions: "what CAN happen?" vs "what HAS happened?"
+- **Adversarial history**: Alpha's Attack 3 ("FSM adds nothing over event sourcing") softened through synthesis with Beta/Gamma. FSM adds transition GATING — complementary, not redundant.
 
 ### Phase 3 — Full Rust Dispatch (2-3 days, Gated)
 
-**Gate**: Phase 2 stable through 2+ sessions, kill chain field-tested.
+**Gate**: Phase 2 stable through 2+ sessions, health check field-tested.
 
 Replace remaining TS socket handlers with Rust dispatch. All operations go through the Rust socket server.
 
@@ -351,20 +598,173 @@ This is the fundamental justification for Phase 1. TypeScript makes good error h
 
 | Phase | Duration | Prerequisites | Deliverable |
 |-------|----------|--------------|-------------|
-| **0** | 2-3 days | None | 11 items applied. Errors reach agents. No deadlocks. |
+| **0** | 1 day (actual) | None | 11 items applied. Errors reach agents. No deadlocks. |
 | **Gate review** | 1 day | Phase 0 complete | Latency benchmark. FP recurrence count. Budget approval. |
-| **1** | 3-5 days | Gate passes | `pi-teammode-core` binary. Consensus engine + socket server. |
-| **2** | 3-5 days | Phase 1 stable | Type-state FSM + persistence + kill chain. |
-| **3** | 2-3 days | Phase 2 stable | Full Rust dispatch. |
+| **1** | 22 rounds (actual) | Gate 1 passed (155-258 µs) | `pi-teammode-core` binary. Consensus + socket server. TS fallback. |
+| **1.5** | 11 rounds (actual) | Phase 1 stable | 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 resolved. |
+| **2** | 3-5 days (est.) | Phase 1.5 complete | SessionState enum + StateTransition events + FSM gating + health check + shadow diff + 7 transition tests. |
+| **3** | 2-3 days (est.) | Phase 2 stable, health check field-tested | Full Rust dispatch. |
+
+**Phase 1 Gate 1**: ✅ PASSED — latency 15-25× below 5ms threshold.
+**Phase 1.5 Status**: ✅ COMPLETE — team-ms76sc2j, 6 fixes, 4 tests, FP-004 resolved.
+**Phase 2 Gate**: ✅ CLEARED — all blockers resolved. Ready for FSM implementation.
+
+### Future Work (Not Phased)
+
+- **`/team spawn <role>` command**: Agent-side `[[PROPOSE: SPAWN]]` mechanism exists but conductor has no CLI command. Feature gap — low priority.
+- **FP-014**: `write_inbox("conductor", ...)` is a no-op. Agent→conductor channel non-functional. Whiteboard `status` section is current workaround.
+
+---
+
+## 12. Distribution Strategy + Nix Flake
+
+### Distribution Model (Hybrid, 4-Tier)
+
+**Key principle**: The Rust binary (`pi-teammode-core`) is optional. TS falls back to inline handlers when unavailable. Zero-downtime, zero-risk deployment.
+
+| Tier | Method | When Used |
+|------|--------|-----------|
+| 1 | `PI_TEAMMODE_CORE_PATH` env var | Dev override for custom builds |
+| 2 | Nix store path (`result/bin/pi-teammode-core`) | Nix installation via flake |
+| 3 | Bundled `bin/pi-teammode-core-{platform}` | npm package, prebuilt binary |
+| 4 | `which pi-teammode-core` | Manual `cargo install`, PATH |
+
+**TS binary discovery** (in `index.ts`):
+```typescript
+function findRustBinary(): string | null {
+    if (process.env.PI_TEAMMODE_CORE_PATH) return process.env.PI_TEAMMODE_CORE_PATH;
+    const nixPath = `${process.cwd()}/result/bin/pi-teammode-core`;
+    if (fs.existsSync(nixPath)) return nixPath;
+    const platform = `${process.platform}-${process.arch}`;
+    const bundled = path.join(__dirname, "bin", `pi-teammode-core-${platform}`);
+    if (fs.existsSync(bundled)) return bundled;
+    try { return spawnSync("which", ["pi-teammode-core"]).stdout.trim(); } catch {}
+    return null; // Fall back to TS handlers
+}
+```
+
+### Prebuilt Binaries
+
+| Platform | Binary Name | Size (stripped) |
+|----------|------------|-----------------|
+| linux-x64 | `pi-teammode-core-linux-x64` | ~2-3 MB |
+| linux-arm64 | `pi-teammode-core-linux-arm64` | ~2-3 MB |
+| darwin-x64 | `pi-teammode-core-darwin-x64` | ~2-3 MB |
+| darwin-arm64 | `pi-teammode-core-darwin-arm64` | ~2-3 MB |
+
+CI builds all 4 platforms on release. Binaries committed to `bin/` directory. `package.json` `files` field includes `bin/`.
+
+### Nix Flake with Fenix
+
+**Why fenix over `rustPlatform.buildRustPackage` alone**: Fenix pins specific Rust versions and components (stable, rust-analyzer, clippy) independently of nixpkgs. Reproducible across machines. DevShell provides exact toolchain.
+
+**`flake.nix`**:
+```nix
+{
+  description = "pi-teammode — collaborative multi-agent discussion with Rust core";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    fenix = {
+      url = "github:nix-community/fenix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+  outputs = { self, nixpkgs, fenix, flake-utils, ... }:
+    flake-utils.lib.eachDefaultSystem (system: let
+      pkgs = import nixpkgs { inherit system; };
+      rust-toolchain = fenix.packages.${system}.fromToolchainFile {
+        file = ./rust-toolchain.toml;
+        sha256 = "sha256-0000000000000000000000000000000000000000000=";
+      };
+      rustPlatform = pkgs.makeRustPlatform {
+        cargo = rust-toolchain;
+        rustc = rust-toolchain;
+      };
+    in {
+      devShells.default = pkgs.mkShell {
+        buildInputs = [ rust-toolchain pkgs.nodejs_22 pkgs.tmux ];
+        shellHook = ''
+          echo "pi-teammode dev: rustc $(rustc --version) | node $(node --version)"
+        '';
+      };
+      packages.pi-teammode-core = rustPlatform.buildRustPackage {
+        pname = "pi-teammode-core";
+        version = "0.1.0";
+        src = ./pi-teammode-core;
+        cargoHash = ""; # populate after first build
+        meta.platforms = pkgs.lib.platforms.unix;
+      };
+    });
+}
+```
+
+**`rust-toolchain.toml`**:
+```toml
+[toolchain]
+channel = "stable"
+components = ["rustc", "cargo", "rustfmt", "clippy", "rust-analyzer"]
+profile = "minimal"
+```
+
+### Build Commands
+
+| Task | Command |
+|------|---------|
+| Dev shell | `nix develop` |
+| Build Rust | `cargo build --release` |
+| Test Rust | `cargo test` |
+| Nix build | `nix build .#pi-teammode-core` |
+| Cross-compile | `nix build .#packages.aarch64-linux.pi-teammode-core` |
+
+### Project Structure (With Distribution)
+
+```
+pi-teammode/
+├── bin/                         # Prebuilt Rust binaries (committed)
+│   ├── pi-teammode-core-linux-x64
+│   ├── pi-teammode-core-linux-arm64
+│   ├── pi-teammode-core-darwin-x64
+│   └── pi-teammode-core-darwin-arm64
+├── pi-teammode-core/            # Rust source
+│   ├── Cargo.toml
+│   └── src/
+│       ├── main.rs
+│       ├── protocol.rs
+│       ├── consensus.rs
+│       ├── persistence.rs
+│       └── error.rs
+├── flake.nix                    # Nix flake with fenix
+├── rust-toolchain.toml          # Pinned Rust toolchain
+├── package.json                 # npm package metadata
+├── index.ts                     # TS extension (binary discovery + fallback)
+├── team-manager.ts
+├── whiteboard.ts
+├── dashboard.ts
+├── errors.ts
+└── RUST_CORE_IMPLEMENTATION_PLAN.md
+```
+
+### Key Principle
+
+**Rust binary is optional.** TS fallback handles every operation identically when the binary isn't available. This means:
+- No hard dependency on Rust toolchain for users
+- Prebuilt binaries work for common platforms
+- Nix users get reproducible builds
+- Devs can override with `PI_TEAMMODE_CORE_PATH`
+- Everyone else: TS handles everything (Phase 0 guarantees apply)
 
 ---
 
 ## 11. Summary
 
-- **Phase 0 now.** 11 items, ~235 lines TS, 2-3 days. Zero downside. Error handling contract #1.
-- **Phase 1 gated.** 300-400 lines Rust. Consensus + socket. Compiler-enforced errors. Process isolation.
-- **Phases 2-3 deferred.** Gated on Phase 1 success. FSM + persistence + dispatch.
-- **8 of 12 FPs impacted.** 4 preventions + 4 mitigations.
-- **12 of 12 FPs classified with explicit rationale, adversarial history, alternatives rejected, and trade-offs.**
+- **Phase 0 applied.** 11 items, ~235 lines TS. Error handling contract #1.
+- **Phase 1 complete.** ✅ Gate 1 passed (155-258 µs). ~1,401 lines Rust + ~95 lines TS. Consensus + socket. 33 tests. Shadow mode validated.
+- **Phase 1.5 complete.** ✅ 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 fully resolved after 9-round adversarial review.
+- **Phase 2 unblocked.** ✅ Gate cleared. SessionState enum + StateTransition events + FSM gating + 7 transition tests + health check + shadow diff. ~280 lines Rust. Runtime enum (not PhantomData), JSONL config (not SQLite), health check (not kill chain).
+- **Phase 3 deferred.** Gated on Phase 2 stable + health check field-tested. Full Rust dispatch.
+- **Distribution**: Hybrid model — prebuilt binaries (4 platforms) + Nix flake with fenix + PATH fallback. Rust binary optional, TS fallback always works.
+- **14 FPs documented.** 4 preventions + 4 mitigations + 4 unchanged + 2 new (FP-004 extended, FP-014).
+- **25 attack vectors** identified and resolved across 11 rounds of adversarial review (team-ms76sc2j). 4 original Phase 2 components killed, 7 replaced.
 
-*30+ topics. 12 failure patterns. 3 rounds of unanimous consensus. 6 live validations. The FSM bugs we analyzed deadlocked our own session. Adversarial review worked.*
+*50+ topics across 3 sessions. 14 failure patterns. 11 rounds of unanimous consensus. 7 live validations. The FSM bugs we analyzed deadlocked our own session. Adversarial review worked twice.*
