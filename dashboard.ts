@@ -300,22 +300,48 @@ function buildDashboardData(session: TeamSession): any {
       const allTopicFiles = fs.existsSync(topicsDir)
         ? fs.readdirSync(topicsDir).filter((f: string) => f.endsWith(".md")).map((f: string) => `topics/${f}`)
         : [];
-      const topicFileSet = new Set(allTopicFiles);
+      // FP-004 fix: also include session-root .md files (summary-N.md, whiteboard.md) and project-root docs
+      const sessionRoot = path.dirname(topicsDir);
+      let sessionFiles: string[] = [];
+      if (fs.existsSync(sessionRoot)) {
+        sessionFiles = fs.readdirSync(sessionRoot)
+          .filter((f: string) => f.endsWith(".md") && !f.startsWith("."))
+          .map((f: string) => f);
+      }
+      // projectRoot = process.cwd() IS the project root for pi extensions.
+      // path.resolve(sessionRoot, '..') goes to .pi/team-sessions/ — 2 levels too shallow.
+      const projectRoot = process.cwd();
+      const projectFiles = ["RUST_CORE_IMPLEMENTATION_PLAN.md"]
+        .filter((f: string) => fs.existsSync(path.join(projectRoot, f)));
+      const knownFiles = new Set([...allTopicFiles, ...sessionFiles, ...projectFiles]);
+      // Dedup warnings — warn once per unmatched link per session
+      const unmatchedWarns = new Set<string>();
       function normalizeRepliesTo(raw: string | null): string | null {
         if (!raw) return null;
         // Exact match
-        if (topicFileSet.has(raw)) return raw;
-        // Try with topics/ prefix
+        if (knownFiles.has(raw)) return raw;
+        // Try knownFiles with topics/ prefix
         const prefixed = raw.startsWith('topics/') ? raw : `topics/${raw}`;
-        if (topicFileSet.has(prefixed)) return prefixed;
+        if (knownFiles.has(prefixed)) return prefixed;
+        // Strip topics/ prefix and try bare filename.
+        // Line 296 prepends topics/ to all wikilinks, but knownFiles has session files
+        // (summary-N.md, whiteboard.md) and project files as bare names without prefix.
+        if (raw.startsWith('topics/')) {
+          const stripped = raw.slice(7);
+          if (knownFiles.has(stripped)) return stripped;
+          if (!stripped.endsWith('.md') && knownFiles.has(stripped + '.md')) return stripped + '.md';
+        }
         // Try appending .md
         if (!raw.endsWith('.md')) {
-          if (topicFileSet.has(raw + '.md')) return raw + '.md';
+          if (knownFiles.has(raw + '.md')) return raw + '.md';
           const withPrefixAndMd = `topics/${raw}.md`;
-          if (topicFileSet.has(withPrefixAndMd)) return withPrefixAndMd;
+          if (knownFiles.has(withPrefixAndMd)) return withPrefixAndMd;
         }
-        // Case-insensitive partial match (last resort) — P1-3: warn and return null instead of silently matching
-        console.warn(`teammode: normalizeRepliesTo could not resolve "${raw}" — no exact match found`);
+        // Warn once per unmatched link, then silence
+        if (!unmatchedWarns.has(raw)) {
+          unmatchedWarns.add(raw);
+          console.warn(`teammode: normalizeRepliesTo could not resolve "${raw}" — no exact match found`);
+        }
         return null;
       }
       repliesTo = normalizeRepliesTo(repliesTo);
