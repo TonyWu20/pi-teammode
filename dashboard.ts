@@ -284,10 +284,10 @@ function buildDashboardData(session: TeamSession): any {
       // P0-6: Anchor to line-start to prevent matching inside code blocks
       const authorMatch = content.match(/^\*\*Author\*\*:\s*(.+)/m);
       const createdMatch = content.match(/^\*\*Created\*\*:\s*(.+)/m);
-      const repliesMatch = content.match(/\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/);
+      const repliesMatch = content.match(/^\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/m);
       let repliesTo: string | null = repliesMatch?.[1] || null;
       if (!repliesTo) {
-        const linksMatch = content.match(/\*\*Links\*\*:\s*\[\[([^\]]+)\]\]/);
+        const linksMatch = content.match(/^\*\*Links\*\*:\s*\[\[([^\]]+)\]\]/m);
         if (linksMatch) {
           const link = linksMatch[1];
           repliesTo = link.startsWith('topics/') ? link : `topics/${link}`;
@@ -1528,10 +1528,37 @@ function renderSummary(d) {
         '<div class="summary-rendered" style="padding:8px">' + renderMd(d.roundSummaries[r]) + '</div></details>';
     }
   }
+  // Save open/closed state of round summary details before DOM rebuild
+  var openRounds = [];
+  var detailsEls = pane.querySelectorAll('details');
+  for (var di = 0; di < detailsEls.length; di++) {
+    if (detailsEls[di].hasAttribute('open')) {
+      var sm = detailsEls[di].querySelector('summary');
+      if (sm) {
+        var rm = sm.textContent.match(/Round\s+(\d+)/);
+        if (rm) openRounds.push(rm[1]);
+      }
+    }
+  }
+
   if (!html) {
     pane.innerHTML = '<span class="empty-state">No summary yet.</span>';
   } else {
     pane.innerHTML = html;
+  }
+
+  // Restore open state of matching round details
+  if (openRounds.length > 0) {
+    var newDetails = pane.querySelectorAll('details');
+    for (var nd = 0; nd < newDetails.length; nd++) {
+      var ns = newDetails[nd].querySelector('summary');
+      if (ns) {
+        var nrm = ns.textContent.match(/Round\s+(\d+)/);
+        if (nrm && openRounds.indexOf(nrm[1]) >= 0) {
+          newDetails[nd].setAttribute('open', '');
+        }
+      }
+    }
   }
 }
 
