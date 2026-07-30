@@ -12,16 +12,16 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type {
-  ConsensusState,
-  Decision,
-  SpawnProposal,
-  TeamSession,
-  Vote,
-  WhiteboardIndex,
-  WhiteboardTopic,
+import {
+  type ConsensusState,
+  type Decision,
+  type SpawnProposal,
+  type TeamSession,
+  type Vote,
+  type WhiteboardIndex,
+  type WhiteboardTopic,
+  RecoveryHint,
 } from "./types.ts";
-import { RecoveryHint } from "./types.ts";
 import { logError, classifyError } from "./errors.ts";
 
 // ── Atomic write utility ──────────────────────────────────

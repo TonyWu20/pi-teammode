@@ -13,8 +13,7 @@
 import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { TeamSession } from "./types.ts";
-import { RecoveryHint } from "./types.ts";
+import { type TeamSession, RecoveryHint } from "./types.ts";
 import { logError } from "./errors.ts";
 import { writeFileAtomic } from "./whiteboard.ts";
 
@@ -77,6 +76,7 @@ function readConsensusFile(session: TeamSession): any {
       context: "readConsensusFile",
     });
     return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
+  }
 }
 
 function readFileContents(session: TeamSession, relativePath: string): string {
