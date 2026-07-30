@@ -79,7 +79,12 @@ fn now_ms() -> u64 {
 fn main() -> Result<()> {
     let args = parse_args().context("Failed to parse CLI arguments")?;
 
-    // Clean stale socket file
+    // Shadow mode: connect to running TS session, observe traffic
+    if args.shadow {
+        return run_shadow(args);
+    }
+
+    // Server mode: bind socket and handle connections
     let _ = fs::remove_file(&args.socket_path);
 
     // Load consensus events from disk
@@ -355,16 +360,174 @@ fn dispatch(
     }
 }
 
+/// Shadow mode: connect to a running TS session socket and observe all messages.
+/// Rust processes every message through its consensus engine and writes
+/// shadow output for post-session comparison with TS results.
+fn run_shadow(args: Args) -> Result<()> {
+    eprintln!(
+        "teammode: shadow mode — connecting to {}",
+        args.socket_path.display()
+    );
+
+    let stream =
+        UnixStream::connect(&args.socket_path).with_context(|| {
+            format!("Failed to connect to TS socket at {}", args.socket_path.display())
+        })?;
+
+    eprintln!("teammode: shadow connected — observing session");
+
+    let shadow_dir = args.whiteboard_dir.join("shadow");
+    fs::create_dir_all(&shadow_dir)
+        .context("Failed to create shadow output directory")?;
+
+    let store = EventStore::open(shadow_dir.join("shadow-consensus.jsonl"))?;
+    let store_ref = &store;
+    let mut agents = HashSet::new();
+
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    let mut msg_count = 0u64;
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                eprintln!("teammode: shadow — TS socket closed, session ended");
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("teammode: shadow — read error: {e}");
+                break;
+            }
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        msg_count += 1;
+
+        // Parse the client message
+        let msg: ClientMessage = match serde_json::from_str(trimmed) {
+            Ok(m) => m,
+            Err(_) => continue, // Non-standard messages are ignored
+        };
+
+        match msg {
+            ClientMessage::Subscribe { agent } => {
+                agents.insert(agent.clone());
+                eprintln!("teammode: shadow — agent subscribed: {}", agent);
+            }
+            ClientMessage::Vote {
+                agent,
+                vote,
+                reason,
+            } => {
+                if !agents.contains(&agent) {
+                    // Agent not subscribed — shadow knows about it
+                    agents.insert(agent.clone());
+                }
+
+                let all_events = store_ref.all_events();
+                let round = current_round(&all_events);
+
+                let event = ConsensusEvent::Vote {
+                    round,
+                    agent: agent.clone(),
+                    vote,
+                    reason,
+                    ts: now_ms(),
+                };
+                store_ref.push(event);
+
+                // Flush every vote (matching TS behavior)
+                if let Err(e) = store_ref.flush() {
+                    eprintln!("teammode: shadow — flush error: {e}");
+                }
+
+                // Check consensus after every vote
+                let all_events = store_ref.all_events();
+                let (outcome, effects) = check_consensus(&all_events, &agents);
+
+                match outcome {
+                    ConsensusOutcome::Converged { round } => {
+                        eprintln!(
+                            "teammode: shadow — CONSENSUS REACHED round {} by {} agents",
+                            round,
+                            agents.len()
+                        );
+                        for effect in effects {
+                            if let SideEffect::AppendConsensusEvent(e) = effect {
+                                store_ref.push(e);
+                            }
+                        }
+                        let _ = store_ref.flush();
+                    }
+                    ConsensusOutcome::NeedsDiscussion { round } => {
+                        eprintln!(
+                            "teammode: shadow — NEEDS DISCUSSION round {} ({} dissenting)",
+                            round,
+                            agents.len()
+                        );
+                        for effect in effects {
+                            if let SideEffect::AppendConsensusEvent(e) = effect {
+                                store_ref.push(e);
+                            }
+                        }
+                        let _ = store_ref.flush();
+                    }
+                    _ => {}
+                }
+            }
+            ClientMessage::Notify { agent, notify_type: _ } => {
+                // Notify messages are ignored in shadow mode
+                eprintln!("teammode: shadow — notify to {}", agent);
+            }
+            _ => {
+                // Other messages (whiteboard_write, topic_write, summary_verify)
+                // are recorded but not processed by consensus engine
+                eprintln!("teammode: shadow — observed {}", msg_count);
+            }
+        }
+    }
+
+    eprintln!("teammode: shadow — session complete, {} messages processed", msg_count);
+    eprintln!(
+        "teammode: shadow — output: {}/shadow-consensus.jsonl",
+        args.whiteboard_dir.display()
+    );
+
+    // Generate consensus event count summary
+    let final_events = store_ref.all_events();
+    let consensus_count = final_events
+        .iter()
+        .filter(|e| matches!(e, ConsensusEvent::ConsensusReached { .. }))
+        .count();
+    eprintln!(
+        "teammode: shadow — {} events, {} consensus rounds",
+        final_events.len(),
+        consensus_count
+    );
+
+    Ok(())
+}
+
 fn parse_args() -> Result<Args> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 5 {
-        anyhow::bail!("Usage: pi-teammode-core --whiteboard-dir <DIR> --socket-path <PATH>");
+    if args.len() < 2 {
+        anyhow::bail!("Usage: pi-teammode-core [--shadow --socket-path <PATH> --whiteboard-dir <DIR>]");
     }
     let mut whiteboard_dir = None;
     let mut socket_path = None;
+    let mut shadow = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--shadow" => {
+                shadow = true;
+            }
             "--whiteboard-dir" => {
                 i += 1;
                 whiteboard_dir = Some(
@@ -385,17 +548,33 @@ fn parse_args() -> Result<Args> {
         }
         i += 1;
     }
-    Ok(Args {
-        whiteboard_dir: whiteboard_dir
-            .ok_or_else(|| anyhow::anyhow!("--whiteboard-dir is required"))?
-            .into(),
-        socket_path: socket_path
-            .ok_or_else(|| anyhow::anyhow!("--socket-path is required"))?
-            .into(),
-    })
+    if shadow {
+        Ok(Args {
+            whiteboard_dir: whiteboard_dir
+                .ok_or_else(|| anyhow::anyhow!("--whiteboard-dir required in shadow mode"))?
+                .into(),
+            socket_path: socket_path
+                .ok_or_else(|| {
+                    anyhow::anyhow!("--socket-path required in shadow mode")
+                })?
+                .into(),
+            shadow: true,
+        })
+    } else {
+        Ok(Args {
+            whiteboard_dir: whiteboard_dir
+                .ok_or_else(|| anyhow::anyhow!("--whiteboard-dir is required"))?
+                .into(),
+            socket_path: socket_path
+                .ok_or_else(|| anyhow::anyhow!("--socket-path is required"))?
+                .into(),
+            shadow: false,
+        })
+    }
 }
 
 struct Args {
     whiteboard_dir: PathBuf,
     socket_path: PathBuf,
+    shadow: bool,
 }
