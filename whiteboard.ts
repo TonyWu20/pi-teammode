@@ -56,7 +56,7 @@ export async function writeFileSerialized(
   // P1-4: Log prior error before continuing chain
   const next = prev.catch((err) => {
     // Phase 0 item #1: log prior write failure before continuing chain
-    logError(process.cwd(), "?", {
+    logError(process.cwd(), "conductor", {
       code: "WRITE_CHAIN_FAILED",
       message: `Prior write in serialized chain failed: ${String(err)}`,
       recovery: RecoveryHint.Retry,
