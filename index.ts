@@ -161,7 +161,7 @@ function setupAgent(
         for (const m of unread) m.read = false;
         return;
       }
-      const summary = unread.map((m: any) => `[${m.from}]: ${m.text.slice(0, 200)}`).join("\n");
+      const summary = unread.map((m: any) => `[${m.from}]: ${m.text}`).join("\n");
       pi.sendUserMessage(`📬 ${unread.length} new team message(s) [${source}]:\n${summary}\n\nRead the whiteboard and respond.`, { deliverAs: "followUp" });
     } catch (err) {
       logError(process.cwd(), sessionId, {
@@ -274,7 +274,7 @@ function setupAgent(
       }
       if (msgs.length === 0) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
       const text = msgs.map((m: any, i: number) =>
-        `${i + 1}. [${m.read ? "✓" : "●"}] ${m.from}: ${m.text.slice(0, 300)}`
+        `${i + 1}. [${m.read ? "✓" : "●"}] ${m.from}: ${m.text}`
       ).join("\n\n");
       return { content: [{ type: "text", text: `📬 ${msgs.length} msg, ${unread.length} unread:\n\n${text}` }], details: {} };
     },

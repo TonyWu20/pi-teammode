@@ -191,7 +191,7 @@ async function launchAgentPane(
   const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
   const initialTask = opts?.resume
     ? `You are ${agent.name} (${agent.role}) resuming a team discussion. Read the whiteboard and pick up where you left off.`
-    : `You are ${agent.name} (${agent.role}) in a team discussing: ${session.topic.slice(0, 200)}. Read the whiteboard and contribute.`;
+    : `You are ${agent.name} (${agent.role}) in a team discussing: ${session.topic}. Read the whiteboard and contribute.`;
 
   const script = `#!/usr/bin/env bash
 set -e
@@ -1343,7 +1343,7 @@ export async function spawnAgent(
   const sessionFilePath = path.join(P.sessionDir(ctx.cwd, session.id), `agent-${agent.name}.jsonl`);
   const modelFlag = agent.model ? `--model ${agent.model}` : "";
   const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
-  const initialTask = `You are joining a team discussing: ${session.topic.slice(0, 200)}. Reason: ${reason}. Read the whiteboard and contribute.`;
+  const initialTask = `You are joining a team discussing: ${session.topic}. Reason: ${reason}. Read the whiteboard and contribute.`;
 
   const script = `#!/usr/bin/env bash
 set -e
