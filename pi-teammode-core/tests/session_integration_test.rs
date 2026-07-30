@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -115,10 +116,18 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     assert!(!err["ok"].as_bool().unwrap(), "Malformed JSON must return error");
     assert_eq!(err["code"].as_str().unwrap(), "PARSE_ERROR");
 
-    // Phase 7: Error — unknown agent
+    // Phase 7: Error — identity mismatch (A1 fix: socket subscribed as Alpha cannot vote as Delta)
     let resp = session.send(&mut alpha, r#"{"op":"vote","agent":"Delta","vote":"converged"}"#);
-    assert!(!resp["ok"].as_bool().unwrap(), "Unknown agent must be rejected");
-    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_VOTE");
+    assert!(!resp["ok"].as_bool().unwrap(), "Identity mismatch must be rejected");
+    assert_eq!(resp["code"].as_str().unwrap(), "IDENTITY_MISMATCH",
+        "A1 fix: socket subscribed as Alpha cannot vote as Delta");
+
+    // Also test: truly unknown agent (not subscribed at all) via its own socket
+    let mut delta = session.connect();
+    let resp = session.send(&mut delta, r#"{"op":"vote","agent":"Delta","vote":"converged"}"#);
+    assert!(!resp["ok"].as_bool().unwrap(), "Unsubscribed agent must be rejected");
+    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_VOTE",
+        "Delta not subscribed — must get INVALID_VOTE");
 
     // Phase 8: All responses are valid JSON with "ok" field
     let tests = vec![
@@ -130,4 +139,128 @@ fn session_multi_round_converge_dissent_and_vote_change() {
         let resp = session.send(&mut alpha, msg);
         assert!(resp.get("ok").is_some(), "Every response must have 'ok' field: {}", msg);
     }
+}
+
+/// A3 adversarial test: payload size gate over real socket.
+/// 1.5MB payload must be rejected with PAYLOAD_TOO_LARGE.
+#[test]
+fn a3_payload_gate_rejects_oversized_message() {
+    let session = TestSession::start();
+    let mut client = session.connect();
+
+    // Build a 1.5MB JSON message (exceeds 1MB MAX_MSG_SIZE)
+    let oversized_reason = "x".repeat(1_500_000);
+    let large_msg = format!(
+        r#"{{"op":"vote","agent":"Test","vote":"converged","reason":"{}"}}"#,
+        oversized_reason
+    );
+
+    // Must be rejected before deserialization
+    let resp = session.send(&mut client, &large_msg);
+    assert!(!resp["ok"].as_bool().unwrap(),
+        "A3: Oversized payload must be rejected");
+    assert_eq!(resp["code"].as_str().unwrap(), "PAYLOAD_TOO_LARGE",
+        "A3: Must return PAYLOAD_TOO_LARGE, not a parse error");
+    assert!(resp["recoverable"].as_bool().unwrap(),
+        "A3: Payload error must be recoverable");
+}
+
+/// A4 adversarial test: empty agent name rejected over real socket.
+#[test]
+fn a4_empty_agent_name_rejected() {
+    let session = TestSession::start();
+    let mut client = session.connect();
+
+    // Subscribe with empty agent name
+    let resp = session.send(&mut client, r#"{"op":"subscribe","agent":""}"#);
+    assert!(!resp["ok"].as_bool().unwrap(),
+        "A4: Empty agent subscribe must be rejected");
+    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_AGENT",
+        "A4: Must return INVALID_AGENT");
+
+    // Also test: 65-char agent name (exceeds max 64)
+    let long_name = "A".repeat(65);
+    let msg = format!(r#"{{"op":"subscribe","agent":"{}"}}"#, long_name);
+    let resp = session.send(&mut client, &msg);
+    assert!(!resp["ok"].as_bool().unwrap(),
+        "A4: 65-char agent name must be rejected");
+    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_AGENT",
+        "A4: Long name must return INVALID_AGENT");
+}
+
+/// A4 (variant): vote with empty agent name — identity check fires first (A1 before A4)
+/// Subscribed as "Real", voting as "" → IDENTITY_MISMATCH from A1 gate
+#[test]
+fn a4_vote_with_empty_agent_triggers_identity_check_first() {
+    let session = TestSession::start();
+    let mut client = session.connect();
+    session.send(&mut client, r#"{"op":"subscribe","agent":"Real"}"#);
+
+    let resp = session.send(&mut client, r#"{"op":"vote","agent":"","vote":"converged"}"#);
+    assert!(!resp["ok"].as_bool().unwrap(),
+        "A4: Empty agent in vote must be rejected");
+    // A1 identity gate fires before A4 name validation
+    assert_eq!(resp["code"].as_str().unwrap(), "IDENTITY_MISMATCH",
+        "A4: Empty agent triggers identity mismatch first (Real vs '')");
+}
+
+/// A8 adversarial test: events survive a flush failure (read-only filesystem).
+/// Tests the fix: last_flushed advanced AFTER successful I/O, not before.
+#[test]
+fn a8_flush_failure_does_not_lose_events() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.jsonl");
+    let store = pi_teammode_core::persistence::EventStore::open(&path).unwrap();
+
+    // Push a base event and flush successfully
+    store.push(pi_teammode_core::ConsensusEvent::RoundStart { round: 1, ts: 1000 });
+    store.flush().unwrap();
+    assert_eq!(
+        pi_teammode_core::persistence::EventStore::open(&path).unwrap().all_events().len(),
+        1
+    );
+
+    // Make file read-only so subsequent writes fail
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    // Push a second event (in memory)
+    store.push(pi_teammode_core::ConsensusEvent::Vote {
+        round: 1,
+        agent: "Alpha".into(),
+        vote: pi_teammode_core::VoteType::Converged,
+        reason: None,
+        ts: 2000,
+    });
+
+    // Flush MUST fail — file is read-only
+    let result = store.flush();
+    assert!(result.is_err(), "A8: Flush must fail on read-only filesystem");
+
+    // Restore permissions
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Re-open from disk — should have ONLY 1 event (RoundStart)
+    // The Vote event was in pending but never flushed due to I/O failure
+    let store_reloaded = pi_teammode_core::persistence::EventStore::open(&path).unwrap();
+    assert_eq!(
+        store_reloaded.all_events().len(),
+        1,
+        "A8: Only RoundStart should be on disk (Vote flush failed and was not advanced)"
+    );
+
+    // The in-memory store should still have both events (pending for retry)
+    assert_eq!(
+        store.all_events().len(),
+        2,
+        "A8: In-memory store should still have both events for retry"
+    );
+
+    // Retry flush — should succeed now
+    store.flush().unwrap();
+    let store_retried = pi_teammode_core::persistence::EventStore::open(&path).unwrap();
+    assert_eq!(
+        store_retried.all_events().len(),
+        2,
+        "A8: After retry, both events should be on disk"
+    );
 }
