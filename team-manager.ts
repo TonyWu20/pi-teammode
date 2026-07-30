@@ -303,7 +303,7 @@ export function writeInbox(
       msgs = JSON.parse(fs.readFileSync(filePath, "utf-8"));
     } catch (err) {
       // P0-8: Log corruption, preserve backup before overwriting
-      console.error(`teammode: corrupted inbox for ${agentName}, backing up:`, err);
+      logError(process.cwd(), session.id, { code: "INBOX_CORRUPT_BACKUP", message: `Corrupted inbox for ${agentName}, backing up: ${String(err)}`, recovery: RecoveryHint.Correct, context: "writeInbox", agent: agentName });
       try {
         fs.renameSync(filePath, filePath + `.corrupted-${Date.now()}`);
       } catch { /* rename failed, will overwrite */ }
@@ -331,7 +331,7 @@ export function readInbox(
     }
     return all;
   } catch (err) {
-    console.error("teammode: corrupted inbox read for", agentName, err);
+    logError(process.cwd(), session.id, { code: "INBOX_CORRUPT_READ", message: `Corrupted inbox read for ${agentName}: ${String(err)}`, recovery: RecoveryHint.Correct, context: "readInbox", agent: agentName });
     return [];
   }
 }
@@ -391,7 +391,7 @@ function startWatcher(
 
     (session as any)._watcher = watcher;
   } catch (err) {
-    console.error("TeamMode: watcher failed:", err);
+    logError(process.cwd(), session.id, { code: "WATCHER_FAILED", message: `File watcher failed: ${String(err)}`, recovery: RecoveryHint.Escalate, context: "startWatcher" });
   }
 }
 
@@ -612,7 +612,7 @@ const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
   summarizing: ["verifying", "active", "stopped"],
   verifying: ["complete", "active", "executing", "stopped"],
   executing: ["active", "stopped"],
-  complete: ["active"],
+  complete: ["active", "executing"],
   stopped: ["active"],
 };
 
@@ -730,7 +730,7 @@ function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
       // Rename legacy file
       fs.renameSync(legacyPath, legacyPath + ".bak");
     } catch (err) {
-      console.error("teammode: consensus migration failed, keeping legacy data:", err);
+      logError(process.cwd(), session.id, { code: "CONSENSUS_MIGRATION_FAILED", message: `Consensus migration failed, keeping legacy data: ${String(err)}`, recovery: RecoveryHint.Correct, context: "readConsensusEvents" });
     }
   }
 
@@ -740,12 +740,12 @@ function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
     return content.split("\n").filter(Boolean).map((line) => {
       try { return JSON.parse(line) as ConsensusEvent; } catch (err) {
         // P0-10: Log corrupt lines instead of silently dropping votes
-        console.warn("teammode: corrupted consensus event line:", line.slice(0, 200));
+        logError(process.cwd(), session.id, { code: "CONSENSUS_EVENT_CORRUPT", message: `Corrupted consensus event line: ${line.slice(0, 200)}`, recovery: RecoveryHint.Correct, context: "readConsensusEvents" });
         return null;
       }
     }).filter(Boolean) as ConsensusEvent[];
   } catch (err) {
-    console.error("teammode: cannot read consensus events:", err);
+    logError(process.cwd(), session.id, { code: "CONSENSUS_READ_FAILED", message: `Cannot read consensus events: ${String(err)}`, recovery: RecoveryHint.Retry, context: "readConsensusEvents" });
     return [];
   }
 }
@@ -1057,7 +1057,7 @@ function checkVerificationComplete(session: TeamSession): void {
       clean += `\n\n### Verification: ${agent} — ${verdict}\n`;
     }
     writeFileAtomic(summaryPath, clean + "\n");
-    console.warn(`teammode: deduped ${headingCount} headings to ${verdicts.size} unique verdicts in summary-${summaryRound}.md`);
+    logError(process.cwd(), session.id, { code: "VERIFICATION_DEDUP", message: `Deduped ${headingCount} headings to ${verdicts.size} unique verdicts in summary-${summaryRound}.md`, recovery: RecoveryHint.Correct, context: "checkVerificationComplete" });
   }
 
   // REVISION_NEEDED from non-Alpha agents (B5): revert to active, notify Alpha
@@ -1653,7 +1653,7 @@ function readFile(session: TeamSession, relativePath: string): string {
     if (!stat.isFile()) return "";
     return fs.readFileSync(absPath, "utf-8");
   } catch (err) {
-    console.warn(`teammode: cannot read file:`, err);
+    logError(process.cwd(), session.id, { code: "READ_FILE_FAILED", message: `Cannot read file ${relativePath}: ${String(err)}`, recovery: RecoveryHint.Retry, context: "readFile" });
     return "";
   }
 }
@@ -1662,7 +1662,7 @@ function readFileRaw(absolutePath: string): string {
   try {
     return fs.readFileSync(absolutePath, "utf-8");
   } catch (err) {
-    console.warn(`teammode: cannot read file:`, err);
+    logError(process.cwd(), "conductor", { code: "READ_FILE_RAW_FAILED", message: `Cannot read file ${absolutePath}: ${String(err)}`, recovery: RecoveryHint.Retry, context: "readFileRaw" });
     return "";
   }
 }
