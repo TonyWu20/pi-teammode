@@ -280,14 +280,16 @@ function buildDashboardData(session: TeamSession): any {
           content = healed;
         }
       }
-      const titleMatch = content.match(/^#{1,2}\s+(.+)$/m);
+      // Strip code blocks before metadata extraction (FP-004: regex inside code blocks)
+      const contentWithoutCode = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`]+`/g, '');
+      const titleMatch = contentWithoutCode.match(/^#{1,2}\s+(.+)$/m);
       // P0-6: Anchor to line-start to prevent matching inside code blocks
-      const authorMatch = content.match(/^\*\*Author\*\*:\s*(.+)/m);
-      const createdMatch = content.match(/^\*\*Created\*\*:\s*(.+)/m);
-      const repliesMatch = content.match(/^\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/m);
+      const authorMatch = contentWithoutCode.match(/^\*\*Author\*\*:\s*(.+)/m);
+      const createdMatch = contentWithoutCode.match(/^\*\*Created\*\*:\s*(.+)/m);
+      const repliesMatch = contentWithoutCode.match(/^\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/m);
       let repliesTo: string | null = repliesMatch?.[1] || null;
       if (!repliesTo) {
-        const linksMatch = content.match(/^\*\*Links\*\*:\s*\[\[([^\]]+)\]\]/m);
+        const linksMatch = contentWithoutCode.match(/^\*\*Links\*\*:\s*\[\[([^\]]+)\]\]/m);
         if (linksMatch) {
           const link = linksMatch[1];
           repliesTo = link.startsWith('topics/') ? link : `topics/${link}`;
