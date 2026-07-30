@@ -92,3 +92,77 @@ pub struct ErrorLogEntry {
     pub agent: Option<String>,
     pub op: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ServerResponse;
+
+    #[test]
+    fn parse_error_is_recoverable() {
+        let err = TeamError::ParseError(
+            serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+        );
+        assert!(err.recoverable());
+        assert_eq!(err.code(), "PARSE_ERROR");
+    }
+
+    #[test]
+    fn io_error_is_not_recoverable() {
+        let err = TeamError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(!err.recoverable());
+        assert_eq!(err.code(), "IO_ERROR");
+    }
+
+    #[test]
+    fn lock_poisoned_is_recoverable() {
+        let err = TeamError::LockPoisoned("test".into());
+        assert!(err.recoverable());
+        assert_eq!(err.code(), "LOCK_POISONED");
+    }
+
+    #[test]
+    fn disk_full_is_not_recoverable() {
+        let err = TeamError::DiskFull("no space".into());
+        assert!(!err.recoverable());
+        assert_eq!(err.code(), "DISK_FULL");
+    }
+
+    #[test]
+    fn payload_too_large_check() {
+        let err = TeamError::PayloadTooLarge {
+            max: 10240,
+            size: 50000,
+        };
+        assert_eq!(err.code(), "PAYLOAD_TOO_LARGE");
+        assert!(err.recoverable());
+        assert!(err.suggestion().unwrap().contains("Reduce"));
+    }
+
+    #[test]
+    fn from_io_error_conversion() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file missing");
+        let team_err: TeamError = io_err.into();
+        assert!(matches!(team_err, TeamError::Io(_)));
+    }
+
+    #[test]
+    fn from_serde_error_conversion() {
+        let serde_err =
+            serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let team_err: TeamError = serde_err.into();
+        assert!(matches!(team_err, TeamError::ParseError(_)));
+    }
+
+    #[test]
+    fn error_into_response_produces_valid_json() {
+        let err = TeamError::Internal("test".into());
+        let resp: ServerResponse = err.into();
+        assert!(!resp.ok);
+        assert_eq!(resp.code.unwrap(), "INTERNAL");
+    }
+}
+

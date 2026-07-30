@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::error::{ErrorLogEntry, TeamError};use crate::protocol::ConsensusEvent;
+use crate::error::{ErrorLogEntry, TeamError};
+use crate::protocol::ConsensusEvent;
 
 struct EventBuffer {
     events: Vec<ConsensusEvent>,
@@ -130,3 +131,71 @@ pub fn log_error(whiteboard_dir: &Path, entry: &ErrorLogEntry) {
         let _ = file.sync_all();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_empty_returns_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = EventStore::open(dir.path().join("test.jsonl")).unwrap();
+        assert!(store.all_events().is_empty());
+    }
+
+    #[test]
+    fn open_nonexistent_returns_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store =
+            EventStore::open(dir.path().join("nonexistent.jsonl")).unwrap();
+        assert!(store.all_events().is_empty());
+    }
+
+    #[test]
+    fn push_and_flush_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.jsonl");
+        let store = EventStore::open(&path).unwrap();
+        store.push(ConsensusEvent::RoundStart { round: 1, ts: 1000 });
+        store.flush().unwrap();
+        let store2 = EventStore::open(&path).unwrap();
+        assert_eq!(store2.all_events().len(), 1);
+    }
+
+    #[test]
+    fn corrupt_line_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.jsonl");
+        fs::write(&path, "not valid json\n").unwrap();
+        let store = EventStore::open(&path).unwrap();
+        assert!(store.all_events().is_empty());
+    }
+
+    #[test]
+    fn empty_lines_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.jsonl");
+        fs::write(&path, "\n\n").unwrap();
+        let store = EventStore::open(&path).unwrap();
+        assert!(store.all_events().is_empty());
+    }
+
+    #[test]
+    fn cross_process_append_tolerates_legacy_format() {
+        // Simulate TS writing a final_call event (legacy format)
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.jsonl");
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, r#"{{"type":"final_call","round":1,"ts":1000}}"#)
+            .unwrap();
+        drop(f);
+        // Rust reads — should tolerate unknown event type
+        let store = EventStore::open(&path).unwrap();
+        assert_eq!(store.all_events().len(), 1);
+    }
+}
+

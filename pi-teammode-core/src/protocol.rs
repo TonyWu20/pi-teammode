@@ -101,6 +101,12 @@ impl ServerResponse {
     }
 }
 
+impl From<crate::TeamError> for ServerResponse {
+    fn from(err: crate::TeamError) -> Self {
+        ServerResponse::error(err.code(), &err.to_string(), err.recoverable(), err.suggestion())
+    }
+}
+
 /// Consensus events serialized to JSONL (consensus.jsonl).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -122,6 +128,53 @@ pub enum ConsensusEvent {
     /// Legacy event type written by TS fallback. Tolerated, not produced by Rust.
     #[serde(rename = "final_call")]
     FinalCall { round: u32, ts: u64 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_vote_message() {
+        let json = r#"{"op":"vote","agent":"Alpha","vote":"converged","reason":"agreed"}"#;
+        let msg: ClientMessage = serde_json::from_str(json).unwrap();
+        assert!(matches!(msg, ClientMessage::Vote { .. }));
+    }
+
+    #[test]
+    fn deserialize_rejects_unknown_op() {
+        let json = r#"{"op":"nonexistent"}"#;
+        assert!(serde_json::from_str::<ClientMessage>(json).is_err());
+    }
+
+    #[test]
+    fn deserialize_rejects_unknown_field() {
+        let json =
+            r#"{"op":"vote","agent":"Alpha","vote":"converged","extra_field":123}"#;
+        assert!(serde_json::from_str::<ClientMessage>(json).is_err());
+    }
+
+    #[test]
+    fn server_response_ok_serializes_clean() {
+        let resp = ServerResponse::ok();
+        let json = serde_json::to_string(&resp).unwrap();
+        assert_eq!(json, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn server_response_error_serializes_with_all_fields() {
+        let resp = ServerResponse::error("PARSE_ERROR", "bad json", true, Some("Fix your JSON"));
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""ok":false"#));
+        assert!(json.contains(r#""code":"PARSE_ERROR""#));
+    }
+
+    #[test]
+    fn final_call_event_deserialized_as_tolerated() {
+        let json = r#"{"type":"final_call","round":1,"ts":1000}"#;
+        let event: ConsensusEvent = serde_json::from_str(json).unwrap();
+        assert!(matches!(event, ConsensusEvent::FinalCall { .. }));
+    }
 }
 
 /// Tag stored in ConsensusReached events.

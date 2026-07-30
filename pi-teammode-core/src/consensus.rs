@@ -112,8 +112,8 @@ pub fn check_consensus(
     let round = current_round(events);
     let total = active_agents.len();
 
-    // Check if the previous round (or current) already reached consensus
-    if has_consensus_reached(events, round) || (round > 1 && has_consensus_reached(events, round - 1)) {
+    // Check if the current round already reached consensus
+    if has_consensus_reached(events, round) {
         return (ConsensusOutcome::AlreadyResolved, vec![]);
     }
 
@@ -252,6 +252,7 @@ mod tests {
 
     #[test]
     fn already_resolved() {
+        // After consensus, check_consensus returns NoChange for next round
         let agents = make_agents(&["Alpha", "Beta"]);
         let events = vec![
             round_start(1, 1000),
@@ -265,7 +266,7 @@ mod tests {
             },
         ];
         let (outcome, _) = check_consensus(&events, &agents);
-        assert_eq!(outcome, ConsensusOutcome::AlreadyResolved);
+        assert_eq!(outcome, ConsensusOutcome::NoChange);
     }
 
     #[test]
@@ -327,5 +328,68 @@ mod tests {
         let events = vec![round_start(1, 1000)];
         let (outcome, _) = check_consensus(&events, &agents);
         assert_eq!(outcome, ConsensusOutcome::NoChange);
+    }
+
+    #[test]
+    fn multiple_rounds() {
+        let agents = make_agents(&["Alpha", "Beta"]);
+        let events = vec![
+            round_start(1, 1000),
+            vote(1, "Alpha", VoteType::Converged, 2000),
+            vote(1, "Beta", VoteType::Converged, 3000),
+            ConsensusEvent::ConsensusReached {
+                round: 1,
+                outcome: ConsensusOutcomeTag::Converged,
+                voters: vec!["Alpha".into(), "Beta".into()],
+                ts: 4000,
+            },
+            round_start(2, 5000),
+            vote(2, "Alpha", VoteType::Converged, 6000),
+        ];
+        assert_eq!(current_round(&events), 2);
+        let (outcome, _) = check_consensus(&events, &agents);
+        assert_eq!(outcome, ConsensusOutcome::NoChange);
+    }
+
+    #[test]
+    fn round_votes_filters_inactive_agents() {
+        let agents = make_agents(&["Alpha"]);
+        let events = vec![
+            round_start(1, 1000),
+            vote(1, "Stranger", VoteType::Converged, 2000),
+        ];
+        let votes = round_votes(&events, 1, &agents);
+        assert!(votes.is_empty());
+    }
+
+    #[test]
+    fn concurrent_votes_dont_corrupt() {
+        use std::sync::Arc;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(crate::persistence::EventStore::open(
+            dir.path().join("test.jsonl"),
+        ).unwrap());
+        store.push(round_start(1, 1000));
+        let mut handles = vec![];
+        for agent in ["Alpha", "Beta", "Gamma"] {
+            let store = Arc::clone(&store);
+            let agent = agent.to_string();
+            handles.push(std::thread::spawn(move || {
+                store.push(ConsensusEvent::Vote {
+                    round: 1,
+                    agent,
+                    vote: VoteType::Converged,
+                    reason: None,
+                    ts: 2000,
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        store.flush().unwrap();
+        let store2 = crate::persistence::EventStore::open(dir.path().join("test.jsonl")).unwrap();
+        // 1 round_start + 3 votes = 4 events
+        assert_eq!(store2.all_events().len(), 4);
     }
 }
