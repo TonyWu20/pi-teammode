@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::protocol::{ConsensusEvent, ConsensusOutcomeTag, VoteType, SideEffect};
+use crate::protocol::{ConsensusEvent, ConsensusOutcomeTag, VoteType};
 
 /// Result of checking consensus from a sequence of events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +174,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SideEffect;
 
     fn make_agents(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
