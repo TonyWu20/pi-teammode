@@ -57,6 +57,7 @@ fn event_round(event: &ConsensusEvent) -> Option<u32> {
         ConsensusEvent::FinalCall { round, .. } => Some(*round),
     ConsensusEvent::ExecutionBegin { .. } => None,
     ConsensusEvent::ExecutionEnd { .. } => None,
+    ConsensusEvent::StateTransition { .. } => None,
     ConsensusEvent::Unknown => None,
     }
 }

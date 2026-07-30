@@ -133,6 +133,16 @@ pub enum ConsensusEvent {
     ExecutionBegin { agent: String, ts: u64 },
     #[serde(rename = "execution_end")]
     ExecutionEnd { agent: String, ts: u64 },
+    /// State transition event — Phase 2 FSM checkpoint.
+    /// from/to are String (not SessionState) for version tolerance across binary upgrades.
+    #[serde(rename = "state_transition")]
+    StateTransition {
+        from: String,
+        to: String,
+        trigger: String,
+        actor: String,
+        ts: u64,
+    },
     /// Catch-all for any other TS-specific event types.
     #[serde(other)]
     Unknown,
@@ -167,6 +177,13 @@ mod tests {
         let json = r#"{"type":"final_call","round":1,"ts":1000}"#;
         let event: ConsensusEvent = serde_json::from_str(json).unwrap();
         assert!(matches!(event, ConsensusEvent::FinalCall { .. }));
+    }
+
+    #[test]
+    fn state_transition_deserialized() {
+        let json = r#"{"type":"state_transition","from":"active","to":"converged","trigger":"consensus_reached","actor":"system","ts":1000}"#;
+        let event: ConsensusEvent = serde_json::from_str(json).unwrap();
+        assert!(matches!(event, ConsensusEvent::StateTransition { from, to, .. } if from == "active" && to == "converged"));
     }
 }
 

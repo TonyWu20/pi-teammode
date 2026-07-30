@@ -574,7 +574,7 @@ function setTeamState(session: TeamSession, state: TeamState): void {
       to: state,
       ts: Date.now(),
     }) + "\n";
-    const stateJsonlPath = path.join(P.sessionDir(process.cwd(), session.id), "state.jsonl");
+    const stateJsonlPath = P.consensusJsonlPath(process.cwd(), session.id);
     fs.appendFileSync(stateJsonlPath, stateEvent);
 
     writeFileAtomic(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2));
@@ -1444,18 +1444,21 @@ function startWriteServer(session: TeamSession): void {
         try {
           const msg = JSON.parse(line);
           if (msg.op === "subscribe") {
-            subscribedAgent = msg.agent;
-            // P1-1: Warn when replacing existing socket (sub-agent collision detection)
+            // Phase 2: reject duplicate subscriptions (first-subscriber-wins)
             if (agentSockets.has(msg.agent)) {
-              console.warn(`teammode: replacing existing notify socket for ${msg.agent} — possible sub-agent collision`);
+              socket.write(JSON.stringify({ ok: false, code: "AGENT_ALREADY_SUBSCRIBED", message: `Agent '${msg.agent}' already has an active subscription` }) + "\n");
+              return;
             }
+            subscribedAgent = msg.agent;
             agentSockets.set(msg.agent, socket);
             socket.write(JSON.stringify({ ok: true }) + "\n");
           } else if (msg.op === "notify") {
             // Forward notification to target agent's subscribed socket
             const targetSock = agentSockets.get(msg.agent);
             if (targetSock && !targetSock.destroyed) {
-              try { targetSock.write(JSON.stringify({ op: "notify", type: msg.type || "inbox" }) + "\n"); } catch { console.warn("teammode: push notification failed for", msg.agent); }
+              try { targetSock.write(JSON.stringify({ op: "notify", type: msg.type || "inbox" }) + "\n"); } catch {
+              logError(process.cwd(), session.id, { code: "NOTIFY_FORWARD_FAILED", message: `Forward notification failed for ${msg.agent}`, recovery: RecoveryHint.Retry, context: "startWriteServer", agent: msg.agent });
+            }
             }
             socket.write(JSON.stringify({ ok: true }) + "\n");
           } else if (msg.op === "vote" && msg.agent) {
@@ -1478,18 +1481,26 @@ function startWriteServer(session: TeamSession): void {
                 ),
               );
           }
-        } catch (e: any) {
+        } catch (e: unknown) {
+          const msg = String(e);
+          logError(process.cwd(), session.id, { code: "SOCKET_PARSE_ERROR", message: `Socket parse error: ${msg}`, recovery: RecoveryHint.Correct, context: "startWriteServer", agent: subscribedAgent || undefined });
           socket.write(
-            JSON.stringify({ ok: false, error: e.message }) + "\n",
+            JSON.stringify({ ok: false, error: msg }) + "\n",
           );
         }
       }
     });
     socket.on("error", () => {
-      if (subscribedAgent) agentSockets.delete(subscribedAgent);
+      if (subscribedAgent) {
+        logError(process.cwd(), session.id, { code: "SOCKET_ERROR", message: `Socket error for ${subscribedAgent}`, recovery: RecoveryHint.Retry, context: "startWriteServer", agent: subscribedAgent });
+        agentSockets.delete(subscribedAgent);
+      }
     });
     socket.on("close", () => {
-      if (subscribedAgent) agentSockets.delete(subscribedAgent);
+      if (subscribedAgent) {
+        logError(process.cwd(), session.id, { code: "SOCKET_CLOSE", message: `Socket closed for ${subscribedAgent}`, recovery: RecoveryHint.Retry, context: "startWriteServer", agent: subscribedAgent });
+        agentSockets.delete(subscribedAgent);
+      }
     });
   });
   server.listen(sockPath);
@@ -1501,7 +1512,11 @@ export function notifyAgent(session: TeamSession, agentName: string, type: strin
   const agentSockets = (session as any).agentSockets as Map<string, Socket> | undefined;
   const sock = agentSockets?.get(agentName);
   if (sock && !sock.destroyed) {
-    try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch (err) { console.warn("teammode: push notification failed for", agentName, err); }
+    try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch (err) {
+      // Remove stale socket entry on write failure
+      agentSockets?.delete(agentName);
+      logError(process.cwd(), session.id, { code: "NOTIFY_FAILED", message: `Push notification failed for ${agentName}: ${String(err)}`, recovery: RecoveryHint.Retry, context: "notifyAgent", agent: agentName });
+    }
   }
 }
 

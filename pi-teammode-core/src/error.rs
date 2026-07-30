@@ -36,6 +36,9 @@ pub enum TeamError {
 
     #[error("Payload too large: {size} bytes (max {max})")]
     PayloadTooLarge { size: usize, max: usize },
+
+    #[error("Invalid state transition: {from} → {to}")]
+    InvalidTransition { from: String, to: String },
 }
 
 impl TeamError {
@@ -53,6 +56,7 @@ impl TeamError {
             TeamError::EncodingError(_) => "ENCODING_ERROR",
             TeamError::UnknownOp { .. } => "UNKNOWN_OP",
             TeamError::PayloadTooLarge { .. } => "PAYLOAD_TOO_LARGE",
+            TeamError::InvalidTransition { .. } => "INVALID_TRANSITION",
         }
     }
 
@@ -79,6 +83,7 @@ impl TeamError {
             TeamError::EncodingError(_) => Some("Use valid UTF-8 in your message."),
             TeamError::UnknownOp { .. } => Some("TS fallback will handle this operation."),
             TeamError::PayloadTooLarge { .. } => Some("Reduce your message size."),
+            TeamError::InvalidTransition { .. } => Some("This operation is not allowed in the current session state."),
         }
     }
 }
@@ -140,6 +145,19 @@ mod tests {
         assert_eq!(err.code(), "PAYLOAD_TOO_LARGE");
         assert!(err.recoverable());
         assert!(err.suggestion().unwrap().contains("Reduce"));
+    }
+
+    #[test]
+    fn invalid_transition_check() {
+        let err = TeamError::InvalidTransition {
+            from: "active".into(),
+            to: "complete".into(),
+        };
+        assert_eq!(err.code(), "INVALID_TRANSITION");
+        assert!(err.recoverable());
+        assert!(err.suggestion().unwrap().contains("session state"));
+        assert!(err.to_string().contains("active"));
+        assert!(err.to_string().contains("complete"));
     }
 
     #[test]

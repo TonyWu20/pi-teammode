@@ -299,6 +299,7 @@ function setupAgent(
         if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* new inbox */ } }
         msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
         writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
+        sent++;
       }
       return { content: [{ type: "text", text: `Broadcast to ${sent} teammate(s).` }], details: {} };
     },
