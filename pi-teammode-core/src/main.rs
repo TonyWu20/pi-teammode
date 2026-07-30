@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -363,164 +363,130 @@ fn dispatch(
 /// Shadow mode: connect to a running TS session socket and observe all messages.
 /// Rust processes every message through its consensus engine and writes
 /// shadow output for post-session comparison with TS results.
+/// Shadow mode: watch consensus.jsonl for changes, process through consensus engine.
+/// Works by polling the file — no socket protocol dependency.
 fn run_shadow(args: Args) -> Result<()> {
+    let consensus_path = args
+        .consensus_path
+        .as_ref()
+        .expect("consensus_path required in shadow mode");
+    let output_dir = &args.whiteboard_dir;
+
     eprintln!(
-        "teammode: shadow mode — connecting to {}",
-        args.socket_path.display()
+        "teammode: shadow — watching {}",
+        consensus_path.display()
     );
 
-    let stream =
-        UnixStream::connect(&args.socket_path).with_context(|| {
-            format!("Failed to connect to TS socket at {}", args.socket_path.display())
-        })?;
+    fs::create_dir_all(output_dir).context("Failed to create shadow output directory")?;
 
-    eprintln!("teammode: shadow connected — observing session");
-
-    let shadow_dir = args.whiteboard_dir.join("shadow");
-    fs::create_dir_all(&shadow_dir)
-        .context("Failed to create shadow output directory")?;
-
-    let store = EventStore::open(shadow_dir.join("shadow-consensus.jsonl"))?;
-    let store_ref = &store;
-    let mut agents = HashSet::new();
-
-    let mut reader = BufReader::new(&stream);
-    let mut line = String::new();
-    let mut msg_count = 0u64;
+    let shadow_path = output_dir.join("shadow-consensus.jsonl");
+    let mut agents: HashSet<String> = HashSet::new();
+    let mut last_size = 0u64;
+    let mut poll_count = 0u64;
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                eprintln!("teammode: shadow — TS socket closed, session ended");
-                break;
+        poll_count += 1;
+
+        // Check if consensus.jsonl exists and has grown
+        let current_size = match fs::metadata(consensus_path) {
+            Ok(m) => m.len(),
+            Err(_) => {
+                if poll_count == 1 {
+                    eprintln!("teammode: shadow — waiting for consensus.jsonl to appear...");
+                }
+                thread::sleep(Duration::from_millis(500));
+                continue;
             }
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("teammode: shadow — read error: {e}");
-                break;
-            }
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        msg_count += 1;
-
-        // Parse the client message
-        let msg: ClientMessage = match serde_json::from_str(trimmed) {
-            Ok(m) => m,
-            Err(_) => continue, // Non-standard messages are ignored
         };
 
-        match msg {
-            ClientMessage::Subscribe { agent } => {
-                agents.insert(agent.clone());
-                eprintln!("teammode: shadow — agent subscribed: {}", agent);
+        if current_size > last_size {
+            // New data available — re-read all events
+            let all_events = match EventStore::open(consensus_path) {
+                Ok(store) => store.all_events(),
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
+
+            if all_events.is_empty() {
+                last_size = current_size;
+                thread::sleep(Duration::from_millis(500));
+                continue;
             }
-            ClientMessage::Vote {
-                agent,
-                vote,
-                reason,
-            } => {
-                if !agents.contains(&agent) {
-                    // Agent not subscribed — shadow knows about it
+
+            // Extract agent names from vote events
+            for event in &all_events {
+                if let ConsensusEvent::Vote { agent, .. } = event {
                     agents.insert(agent.clone());
                 }
+            }
 
-                let all_events = store_ref.all_events();
-                let round = current_round(&all_events);
+            // Write raw events to shadow output
+            let shadow_store = EventStore::open(&shadow_path)?;
+            for event in &all_events {
+                shadow_store.push(event.clone());
+            }
+            shadow_store.flush()?;
 
-                let event = ConsensusEvent::Vote {
-                    round,
-                    agent: agent.clone(),
-                    vote,
-                    reason,
-                    ts: now_ms(),
-                };
-                store_ref.push(event);
+            // Run consensus check
+            let (outcome, _effects) = check_consensus(&all_events, &agents);
 
-                // Flush every vote (matching TS behavior)
-                if let Err(e) = store_ref.flush() {
-                    eprintln!("teammode: shadow — flush error: {e}");
+            match outcome {
+                ConsensusOutcome::Converged { round } => {
+                    eprintln!(
+                        "teammode: shadow — CONSENSUS REACHED round {} ({} agents, {} events)",
+                        round,
+                        agents.len(),
+                        all_events.len()
+                    );
+                    // Append consensus_reached to shadow output
+                    let shadow_store = EventStore::open(&shadow_path)?;
+                    shadow_store.push(ConsensusEvent::ConsensusReached {
+                        round,
+                        outcome: ConsensusOutcomeTag::Converged,
+                        voters: agents.iter().cloned().collect(),
+                        ts: now_ms(),
+                    });
+                    shadow_store.flush()?;
                 }
-
-                // Check consensus after every vote
-                let all_events = store_ref.all_events();
-                let (outcome, effects) = check_consensus(&all_events, &agents);
-
-                match outcome {
-                    ConsensusOutcome::Converged { round } => {
+                ConsensusOutcome::NeedsDiscussion { round } => {
+                    eprintln!(
+                        "teammode: shadow — NEEDS DISCUSSION round {} ({} agents, {} events)",
+                        round,
+                        agents.len(),
+                        all_events.len()
+                    );
+                }
+                _ => {
+                    if poll_count % 10 == 0 {
                         eprintln!(
-                            "teammode: shadow — CONSENSUS REACHED round {} by {} agents",
-                            round,
+                            "teammode: shadow — watching ({} events, {} agents)",
+                            all_events.len(),
                             agents.len()
                         );
-                        for effect in effects {
-                            if let SideEffect::AppendConsensusEvent(e) = effect {
-                                store_ref.push(e);
-                            }
-                        }
-                        let _ = store_ref.flush();
                     }
-                    ConsensusOutcome::NeedsDiscussion { round } => {
-                        eprintln!(
-                            "teammode: shadow — NEEDS DISCUSSION round {} ({} dissenting)",
-                            round,
-                            agents.len()
-                        );
-                        for effect in effects {
-                            if let SideEffect::AppendConsensusEvent(e) = effect {
-                                store_ref.push(e);
-                            }
-                        }
-                        let _ = store_ref.flush();
-                    }
-                    _ => {}
                 }
             }
-            ClientMessage::Notify { agent, notify_type: _ } => {
-                // Notify messages are ignored in shadow mode
-                eprintln!("teammode: shadow — notify to {}", agent);
-            }
-            _ => {
-                // Other messages (whiteboard_write, topic_write, summary_verify)
-                // are recorded but not processed by consensus engine
-                eprintln!("teammode: shadow — observed {}", msg_count);
-            }
+
+            last_size = current_size;
         }
+
+        thread::sleep(Duration::from_millis(500));
     }
-
-    eprintln!("teammode: shadow — session complete, {} messages processed", msg_count);
-    eprintln!(
-        "teammode: shadow — output: {}/shadow-consensus.jsonl",
-        args.whiteboard_dir.display()
-    );
-
-    // Generate consensus event count summary
-    let final_events = store_ref.all_events();
-    let consensus_count = final_events
-        .iter()
-        .filter(|e| matches!(e, ConsensusEvent::ConsensusReached { .. }))
-        .count();
-    eprintln!(
-        "teammode: shadow — {} events, {} consensus rounds",
-        final_events.len(),
-        consensus_count
-    );
-
-    Ok(())
 }
 
 fn parse_args() -> Result<Args> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        anyhow::bail!("Usage: pi-teammode-core [--shadow --socket-path <PATH> --whiteboard-dir <DIR>]");
+        anyhow::bail!(
+            "Usage: pi-teammode-core [--whiteboard-dir <DIR> --socket-path <PATH>]\n  or: pi-teammode-core --shadow --consensus-path <JSONL> --output-dir <DIR>"
+        );
     }
     let mut whiteboard_dir = None;
     let mut socket_path = None;
+    let mut consensus_path = None;
+    let mut output_dir = None;
     let mut shadow = false;
     let mut i = 1;
     while i < args.len() {
@@ -544,20 +510,38 @@ fn parse_args() -> Result<Args> {
                         .clone(),
                 );
             }
+            "--consensus-path" => {
+                i += 1;
+                consensus_path = Some(
+                    args.get(i).ok_or_else(|| {
+                        anyhow::anyhow!("Missing --consensus-path value")
+                    })?
+                    .clone(),
+                );
+            }
+            "--output-dir" => {
+                i += 1;
+                output_dir = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("Missing --output-dir value"))?
+                        .clone(),
+                );
+            }
             other => anyhow::bail!("Unknown argument: {}", other),
         }
         i += 1;
     }
     if shadow {
         Ok(Args {
-            whiteboard_dir: whiteboard_dir
-                .ok_or_else(|| anyhow::anyhow!("--whiteboard-dir required in shadow mode"))?
+            whiteboard_dir: output_dir
+                .ok_or_else(|| anyhow::anyhow!("--output-dir required in shadow mode"))?
                 .into(),
-            socket_path: socket_path
-                .ok_or_else(|| {
-                    anyhow::anyhow!("--socket-path required in shadow mode")
-                })?
-                .into(),
+            socket_path: PathBuf::from(""),
+            consensus_path: Some(
+                consensus_path
+                    .ok_or_else(|| anyhow::anyhow!("--consensus-path required in shadow mode"))?
+                    .into(),
+            ),
             shadow: true,
         })
     } else {
@@ -568,6 +552,7 @@ fn parse_args() -> Result<Args> {
             socket_path: socket_path
                 .ok_or_else(|| anyhow::anyhow!("--socket-path is required"))?
                 .into(),
+            consensus_path: None,
             shadow: false,
         })
     }
@@ -576,5 +561,6 @@ fn parse_args() -> Result<Args> {
 struct Args {
     whiteboard_dir: PathBuf,
     socket_path: PathBuf,
+    consensus_path: Option<PathBuf>,
     shadow: bool,
 }
