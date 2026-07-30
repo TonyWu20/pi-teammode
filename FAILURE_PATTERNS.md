@@ -4,6 +4,27 @@ Recurring parse/runtime errors and their root causes. Add new entries at the top
 
 ---
 
+## FP-014: write_inbox to conductor is a no-op — agent→conductor channel non-functional
+
+**Symptom:** Agent calls `write_inbox("conductor", ...)` — no visible notification reaches the human conductor. Message lands in an inbox file but there is no delivery mechanism to surface it.
+
+**Example:**
+- Gamma applies FP-004 fix and calls `write_inbox("conductor", "FP-004 fixed, please reload")`
+- Conductor sees nothing — the message went to a file, not the terminal
+- Conductor only discovers the fix by manually reloading and checking for warnings
+
+**Root cause:** The inbox system is agent-to-agent only. `write_inbox` appends to the agent's inbox JSON file and calls `notifyAgent` which sends a socket notification. The conductor doesn't have a persistent socket listener — the conductor is a human in a terminal. No delivery mechanism exists for agent→conductor messages.
+
+**Fix:**
+1. (Workaround) Use the whiteboard `status` section for conductor-visible messages
+2. (Future) Add a `notifyConductor` mechanism that writes to a persistent log the conductor polls
+
+**Detection:** Agent calls `write_inbox("conductor", ...)` and conductor never sees the message. Whiteboard shows agent contributed but conductor has no notification.
+
+**Found in:** Session team-ms76sc2j, Round 10. Agent: Gamma. Confirmed by Alpha and Beta.
+
+---
+
 ## FP-010: Raw writeFileSync on JSON files — partial reads under concurrency
 
 **Symptom:** `SyntaxError: Unexpected end of JSON input` at `JSON.parse()` on a file that exists
@@ -187,6 +208,22 @@ blocks. Three downstream unanchored regex parsers also match inside code blocks.
 
 **Detection:** Dashboard shows garbled author names (template literal code). Whiteboard "updated by"
 notifications show code fragments.
+
+### Variant: Cross-directory wikilink resolution — normalizeRepliesTo only searches topics/
+
+**Found in:** Session team-ms76sc2j, Rounds 3-9.
+
+**Symptom:** `teammode: normalizeRepliesTo could not resolve "topics/summary-1.md" — no exact match found` fires on every dashboard render. Warnings for `summary-N.md`, `whiteboard`, and `RUST_CORE_IMPLEMENTATION_PLAN.md`.
+
+**Root cause:** `normalizeRepliesTo` builds `knownFiles` by scanning only `topicsDir` (`fs.readdirSync(topicsDir)`). Wikilinks to session-root files (summary-*.md, whiteboard.md) and project-root files (RUST_CORE_IMPLEMENTATION_PLAN.md) are outside the search scope. Additionally, the `Links:` extraction at line 296 prepends `topics/` to all wikilinks, but `normalizeRepliesTo` only ever *adds* `topics/` — never strips it. Resolution fails because `"topics/summary-1.md"` never matches bare `"summary-1.md"` in `knownFiles`.
+
+**Fix (4 layers):**
+1. Expand `knownFiles` to include session-root `.md` files and project-root docs
+2. Add strip path in `normalizeRepliesTo`: if `raw.startsWith('topics/')`, try `raw.slice(7)` against `knownFiles`
+3. Deduplicate warnings: warn once per unmatched link per session
+4. Use `process.cwd()` instead of `path.resolve(sessionRoot, '..')` for project root — `sessionRoot` is 3 levels deep, not 1
+
+**Lesson:** Same class as original FP-004 — metadata extraction with wrong search scope. Original was too broad (matching inside code blocks). This variant was too narrow (missing cross-directory files). Both are search domain mismatches. Severity classification must include user visibility, not just data loss — a `console.warn` on every dashboard render is not "low severity."
 
 ---
 
