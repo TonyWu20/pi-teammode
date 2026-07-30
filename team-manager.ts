@@ -553,7 +553,8 @@ function parseAndProcess(
 function setTeamState(session: TeamSession, state: TeamState): void {
   const prev = session.state;
   // Validate transition — block invalid, throw TransitionError (Phase 0 item #2)
-  if (prev !== state && !isValidTransition(prev, state)) {
+  // Fixed: removed prev !== state shortcut that skipped validation for same-state calls
+  if (!isValidTransition(prev, state)) {
     throw new TransitionError(prev, state);
   }
   // Persist to config.json first
@@ -605,15 +606,15 @@ function setTeamState(session: TeamSession, state: TeamState): void {
 // ── State machine transition table ────────────────────────
 // Each state lists its allowed next states. Invalid transitions throw TransitionError.
 const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
-  forming: ["active", "stopped"],
-  active: ["converged", "waiting_for_user", "executing", "stopped", "verifying"],
-  converged: ["summarizing", "verifying", "active", "stopped"],
-  waiting_for_user: ["active", "stopped"],
-  summarizing: ["verifying", "active", "stopped"],
-  verifying: ["complete", "active", "executing", "stopped", "waiting_for_user"],
-  executing: ["active", "stopped"],
-  complete: ["active", "executing", "stopped"],
-  stopped: ["active"],
+  forming: ["active", "stopped", "forming"],
+  active: ["converged", "waiting_for_user", "executing", "stopped", "verifying", "active"],
+  converged: ["summarizing", "verifying", "active", "stopped", "converged"],
+  waiting_for_user: ["active", "stopped", "waiting_for_user"],
+  summarizing: ["verifying", "active", "stopped", "summarizing"],
+  verifying: ["complete", "active", "executing", "stopped", "waiting_for_user", "verifying"],
+  executing: ["active", "stopped", "executing"],
+  complete: ["active", "executing", "stopped", "complete"],
+  stopped: ["active", "stopped"],
 };
 
 function isValidTransition(current: TeamState, next: TeamState): boolean {
