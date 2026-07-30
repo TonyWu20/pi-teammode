@@ -606,13 +606,13 @@ function setTeamState(session: TeamSession, state: TeamState): void {
 // Each state lists its allowed next states. Invalid transitions throw TransitionError.
 const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
   forming: ["active", "stopped"],
-  active: ["converged", "waiting_for_user", "executing", "stopped"],
+  active: ["converged", "waiting_for_user", "executing", "stopped", "verifying"],
   converged: ["summarizing", "verifying", "active", "stopped"],
-  waiting_for_user: ["active"],
+  waiting_for_user: ["active", "stopped"],
   summarizing: ["verifying", "active", "stopped"],
-  verifying: ["complete", "active", "executing", "stopped"],
+  verifying: ["complete", "active", "executing", "stopped", "waiting_for_user"],
   executing: ["active", "stopped"],
-  complete: ["active", "executing"],
+  complete: ["active", "executing", "stopped"],
   stopped: ["active"],
 };
 
