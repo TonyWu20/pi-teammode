@@ -1,5 +1,6 @@
-use std::cell::Cell;
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::cell::Cell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -14,10 +15,14 @@ use anyhow::{Context, Result};
 
 use pi_teammode_core::*;
 
+/// Maximum message size in bytes (1MB). Prevents OOM DoS (A3 fix).
+const MAX_MSG_SIZE: usize = 1_000_000;
+
 /// Shared state accessible from all connection handler threads.
 struct ServerState {
     events: EventStore,
-    agents: Mutex<HashSet<String>>,
+    /// Maps agent name -> socket thread name (A1 fix: socket-to-agent identity binding).
+    agents: Mutex<HashMap<String, String>>,
     started_at: u64,
     whiteboard_dir: PathBuf,
 }
@@ -26,7 +31,7 @@ impl ServerState {
     fn new(events: EventStore, whiteboard_dir: PathBuf) -> Self {
         ServerState {
             events,
-            agents: Mutex::new(HashSet::new()),
+            agents: Mutex::new(HashMap::new()),
             started_at: now_ms(),
             whiteboard_dir,
         }
@@ -36,7 +41,7 @@ impl ServerState {
         now_ms().saturating_sub(self.started_at)
     }
 
-    fn lock_agents(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn lock_agents(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.agents.lock().unwrap_or_else(|poisoned| {
             let msg = "Mutex poisoned — agent list reset".to_string();
             log_error(
@@ -50,7 +55,7 @@ impl ServerState {
                 },
             );
             let mut guard = poisoned.into_inner();
-            *guard = HashSet::new();
+            *guard = HashMap::new();
             guard
         })
     }
@@ -164,12 +169,20 @@ fn handle_client(stream: UnixStream, state: Arc<ServerState>) {
             }
         }
 
+        // A5 fix: check buffer length BEFORE processing.
+        // read_line() can grow unbounded for newline-less payloads — OOM before process_message.
+        if buf.len() > MAX_MSG_SIZE {
+            let fallback = r#"{"ok":false,"code":"PAYLOAD_TOO_LARGE","message":"Line exceeds max size","recoverable":true}"#;
+            let _ = writeln!(&mut writer, "{}", fallback);
+            buf.clear();
+            continue;
+        }
+
         let line = buf.trim();
         if line.is_empty() {
             continue;
         }
 
-        // Process one message with panic containment
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             process_message(line, &state, &subscribed_agent)
         }));
@@ -203,6 +216,16 @@ fn process_message(
     state: &Arc<ServerState>,
     subscribed_agent: &Cell<Option<String>>,
 ) -> Option<ServerResponse> {
+    // A3 fix: payload size gate before deserialization (prevents OOM DoS)
+    if line.len() > MAX_MSG_SIZE {
+        return Some(ServerResponse::error(
+            "PAYLOAD_TOO_LARGE",
+            &format!("Message too large: {} bytes (max {})", line.len(), MAX_MSG_SIZE),
+            true,
+            Some("Reduce your message size."),
+        ));
+    }
+
     let msg = match serde_json::from_str::<ClientMessage>(line) {
         Ok(m) => m,
         Err(e) => {
@@ -251,7 +274,19 @@ fn dispatch(
 ) -> ServerResponse {
     match msg {
         ClientMessage::Subscribe { agent } => {
-            state.lock_agents().insert(agent.clone());
+            // A4 fix: validate agent name is non-empty and reasonable length
+            let trimmed = agent.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                return ServerResponse::error(
+                    "INVALID_AGENT",
+                    &format!("Invalid agent name: '{}' (must be 1-64 chars)", agent),
+                    true,
+                    Some("Use a non-empty agent name."),
+                );
+            }
+            // A1 fix: socket-to-agent identity binding — map agent to thread name
+            let thread_name = std::thread::current().name().unwrap_or("unknown").to_string();
+            state.lock_agents().insert(agent.clone(), thread_name);
             subscribed_agent.set(Some(agent));
             ServerResponse::ok()
         }
@@ -266,12 +301,50 @@ fn dispatch(
         }
 
         ClientMessage::Vote { agent, vote, reason } => {
+            // A1 fix: validate agent in vote matches subscribed identity on this socket
+            let is_subscribed = subscribed_agent.take();
+            match is_subscribed.as_deref() {
+                None => {
+                    // Socket never subscribed — can't vote at all
+                    return ServerResponse::error(
+                        "INVALID_VOTE",
+                        &format!("Agent '{}' has not subscribed to this session", agent),
+                        true,
+                        Some("Subscribe to the session before voting."),
+                    );
+                }
+                Some(registered) if registered != agent => {
+                    // Socket subscribed as X, trying to vote as Y — identity spoofing
+                    subscribed_agent.set(Some(registered.to_string()));
+                    return ServerResponse::error(
+                        "IDENTITY_MISMATCH",
+                        &format!("Vote agent '{}' does not match subscribed identity '{}'", agent, registered),
+                        true,
+                        Some("Use your own agent name for voting, not another agent's."),
+                    );
+                }
+                _ => {
+                    // Identity matches — restore and proceed
+                    subscribed_agent.set(is_subscribed);
+                }
+            }
+
+            // A4 fix: validate agent name
+            if agent.trim().is_empty() || agent.len() > 64 {
+                return ServerResponse::error(
+                    "INVALID_AGENT",
+                    &format!("Invalid agent name: '{}'", agent),
+                    true,
+                    Some("Use a valid non-empty agent name."),
+                );
+            }
+
             let events = state.events.all_events();
             let round = current_round(&events);
 
             // Validate agent membership before any operation
             let active = state.lock_agents().clone();
-            if !active.contains(&agent) {
+            if !active.contains_key(&agent) {
                 return ServerResponse::error(
                     "INVALID_VOTE",
                     &format!("Agent '{}' not recognized in this session", agent),
@@ -316,7 +389,7 @@ fn dispatch(
             }
 
             // Check consensus after vote
-            let active_agents = state.lock_agents().clone();
+            let active_agents: std::collections::HashSet<String> = state.lock_agents().keys().cloned().collect();
             let events = state.events.all_events();
             let (_outcome, side_effects) = check_consensus(&events, &active_agents);
 

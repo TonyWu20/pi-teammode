@@ -80,14 +80,14 @@ impl EventStore {
 
     /// Flush pending events to disk (outside Mutex lock — Gap 5).
     pub fn flush(&self) -> Result<(), TeamError> {
+        // Read pending events under lock (A8 fix: do NOT advance last_flushed yet).
+        // Advancing before I/O means events are lost if the write fails.
         let pending: Vec<ConsensusEvent> = {
-            let mut buf = self.inner.lock().unwrap_or_else(|poisoned| {
+            let buf = self.inner.lock().unwrap_or_else(|poisoned| {
                 eprintln!("teammode: recovered from poisoned EventStore mutex");
                 poisoned.into_inner()
             });
-            let pending: Vec<ConsensusEvent> = buf.events[buf.last_flushed..].to_vec();
-            buf.last_flushed = buf.events.len();
-            pending
+            buf.events[buf.last_flushed..].to_vec()
         };
 
         if pending.is_empty() {
@@ -104,6 +104,16 @@ impl EventStore {
             writeln!(file, "{}", line)?;
         }
         file.sync_all()?;
+
+        // A8 fix: advance last_flushed ONLY after successful I/O, under re-acquired lock.
+        // This prevents data loss: if I/O above fails, pending events remain for retry.
+        {
+            let mut buf = self.inner.lock().unwrap_or_else(|poisoned| {
+                eprintln!("teammode: recovered from poisoned EventStore mutex");
+                poisoned.into_inner()
+            });
+            buf.last_flushed += pending.len();
+        }
         Ok(())
     }
 
