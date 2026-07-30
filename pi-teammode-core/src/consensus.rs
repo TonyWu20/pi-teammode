@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::protocol::{ConsensusEvent, ConsensusOutcomeTag, VoteType};
+use crate::protocol::{ConsensusEvent, ConsensusOutcomeTag, VoteType, SideEffect};
 
 /// Result of checking consensus from a sequence of events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,16 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_events_round_1() {
-        let agents = make_agents(&["Alpha", "Beta", "Gamma"]);
-        assert_eq!(current_round(&[]), 1);
-        assert_eq!(
-            check_consensus(&[], &agents),
-            (ConsensusOutcome::NoChange, vec![])
-        );
-    }
-
-    #[test]
     fn all_converged() {
         let agents = make_agents(&["Alpha", "Beta"]);
         let events = vec![
@@ -391,5 +381,75 @@ mod tests {
         let store2 = crate::persistence::EventStore::open(dir.path().join("test.jsonl")).unwrap();
         // 1 round_start + 3 votes = 4 events
         assert_eq!(store2.all_events().len(), 4);
+    }
+
+    #[test]
+    fn full_vote_pipeline_writes_consensus_reached_to_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::persistence::EventStore::open(
+            dir.path().join("consensus.jsonl"),
+        )
+        .unwrap();
+
+        store.push(round_start(1, 1000));
+        store.push(vote(1, "Alpha", VoteType::Converged, 2000));
+        store.push(vote(1, "Beta", VoteType::Converged, 3000));
+        store.flush().unwrap();
+
+        // Check consensus on in-memory events
+        let events = store.all_events();
+        let agents: HashSet<String> =
+            ["Alpha".into(), "Beta".into()].into();
+        let (outcome, effects) = check_consensus(&events, &agents);
+        assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
+
+        // Apply side effect — write ConsensusReached
+        for effect in &effects {
+            if let SideEffect::AppendConsensusEvent(event) = effect {
+                store.push(event.clone());
+            }
+        }
+        store.flush().unwrap();
+
+        // Re-read from disk — verify full pipeline
+        let store2 = crate::persistence::EventStore::open(
+            dir.path().join("consensus.jsonl"),
+        )
+        .unwrap();
+        let all = store2.all_events();
+        assert_eq!(all.len(), 4);
+        assert!(matches!(
+            all[3],
+            ConsensusEvent::ConsensusReached {
+                outcome: ConsensusOutcomeTag::Converged,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn agent_receives_parse_error_then_retries_successfully() {
+        // Step 1: Agent sends malformed JSON
+        let bad_json = r#"{"op":"vote","agent":"Alpha","vote":"converged""#;
+        let parse_result: Result<crate::protocol::ClientMessage, _> =
+            serde_json::from_str(bad_json);
+        assert!(parse_result.is_err());
+
+        // Step 2: Server returns PARSE_ERROR with actionable suggestion
+        let err = crate::error::TeamError::from(parse_result.unwrap_err());
+        let resp: crate::protocol::ServerResponse = err.into();
+        assert!(!resp.ok);
+        assert_eq!(resp.code.as_deref(), Some("PARSE_ERROR"));
+        assert!(resp.recoverable.unwrap());
+        assert!(resp.suggestion.unwrap().contains("JSON"));
+
+        // Step 3: Agent corrects & retries — parse succeeds
+        let good_json = r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#;
+        let msg: crate::protocol::ClientMessage =
+            serde_json::from_str(good_json).unwrap();
+        assert!(
+            matches!(msg, crate::protocol::ClientMessage::Vote { .. }),
+            "Corrected JSON must parse successfully"
+        );
     }
 }

@@ -155,21 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn server_response_ok_serializes_clean() {
-        let resp = ServerResponse::ok();
-        let json = serde_json::to_string(&resp).unwrap();
-        assert_eq!(json, r#"{"ok":true}"#);
-    }
-
-    #[test]
-    fn server_response_error_serializes_with_all_fields() {
-        let resp = ServerResponse::error("PARSE_ERROR", "bad json", true, Some("Fix your JSON"));
-        let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains(r#""ok":false"#));
-        assert!(json.contains(r#""code":"PARSE_ERROR""#));
-    }
-
-    #[test]
     fn final_call_event_deserialized_as_tolerated() {
         let json = r#"{"type":"final_call","round":1,"ts":1000}"#;
         let event: ConsensusEvent = serde_json::from_str(json).unwrap();

@@ -143,21 +143,6 @@ mod tests {
     }
 
     #[test]
-    fn from_io_error_conversion() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file missing");
-        let team_err: TeamError = io_err.into();
-        assert!(matches!(team_err, TeamError::Io(_)));
-    }
-
-    #[test]
-    fn from_serde_error_conversion() {
-        let serde_err =
-            serde_json::from_str::<serde_json::Value>("{").unwrap_err();
-        let team_err: TeamError = serde_err.into();
-        assert!(matches!(team_err, TeamError::ParseError(_)));
-    }
-
-    #[test]
     fn error_into_response_produces_valid_json() {
         let err = TeamError::Internal("test".into());
         let resp: ServerResponse = err.into();

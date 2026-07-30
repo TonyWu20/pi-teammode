@@ -264,6 +264,17 @@ fn dispatch(
             let events = state.events.all_events();
             let round = current_round(&events);
 
+            // Validate agent membership before any operation
+            let active = state.lock_agents().clone();
+            if !active.contains(&agent) {
+                return ServerResponse::error(
+                    "INVALID_VOTE",
+                    &format!("Agent '{}' not recognized in this session", agent),
+                    true,
+                    Some("Check your agent name matches the session. Agents must subscribe before voting."),
+                );
+            }
+
             // Check if round already resolved
             if has_consensus_reached(&events, round) {
                 return ServerResponse::error(

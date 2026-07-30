@@ -85,8 +85,7 @@ impl EventStore {
                 eprintln!("teammode: recovered from poisoned EventStore mutex");
                 poisoned.into_inner()
             });
-            let last = buf.last_flushed;
-            let pending = buf.events.drain(last..).collect();
+            let pending: Vec<ConsensusEvent> = buf.events[buf.last_flushed..].to_vec();
             buf.last_flushed = buf.events.len();
             pending
         };
