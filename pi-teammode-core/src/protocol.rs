@@ -128,6 +128,14 @@ pub enum ConsensusEvent {
     /// Legacy event type written by TS fallback. Tolerated, not produced by Rust.
     #[serde(rename = "final_call")]
     FinalCall { round: u32, ts: u64 },
+    /// TS execution lifecycle events. Tolerated, not produced by Rust.
+    #[serde(rename = "execution_begin")]
+    ExecutionBegin { agent: String, ts: u64 },
+    #[serde(rename = "execution_end")]
+    ExecutionEnd { agent: String, ts: u64 },
+    /// Catch-all for any other TS-specific event types.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]

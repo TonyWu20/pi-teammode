@@ -382,6 +382,7 @@ fn run_shadow(args: Args) -> Result<()> {
     let shadow_path = output_dir.join("shadow-consensus.jsonl");
     let mut agents: HashSet<String> = HashSet::new();
     let mut last_size = 0u64;
+    let mut last_event_count = 0usize;
     let mut poll_count = 0u64;
 
     loop {
@@ -400,7 +401,7 @@ fn run_shadow(args: Args) -> Result<()> {
         };
 
         if current_size > last_size {
-            // New data available — re-read all events
+            // Read all events from disk
             let all_events = match EventStore::open(consensus_path) {
                 Ok(store) => store.all_events(),
                 Err(_) => {
@@ -415,21 +416,29 @@ fn run_shadow(args: Args) -> Result<()> {
                 continue;
             }
 
-            // Extract agent names from vote events
-            for event in &all_events {
+            // Process only NEW events since last poll
+            let new_events = if last_event_count > 0 && last_event_count < all_events.len() {
+                &all_events[last_event_count..]
+            } else {
+                &all_events[..]
+            };
+            last_event_count = all_events.len();
+
+            // Extract agent names from new vote events
+            for event in new_events {
                 if let ConsensusEvent::Vote { agent, .. } = event {
                     agents.insert(agent.clone());
                 }
             }
 
-            // Write raw events to shadow output
+            // Write new events to shadow output (append only)
             let shadow_store = EventStore::open(&shadow_path)?;
-            for event in &all_events {
+            for event in new_events {
                 shadow_store.push(event.clone());
             }
             shadow_store.flush()?;
 
-            // Run consensus check
+            // Run consensus check on FULL event set (need all history)
             let (outcome, _effects) = check_consensus(&all_events, &agents);
 
             match outcome {
