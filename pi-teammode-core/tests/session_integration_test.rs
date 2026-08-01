@@ -14,6 +14,34 @@ struct TestSession {
 impl TestSession {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        // Round 110 fix (Gamma 176): the consensus roster comes from
+        // config.json and the lifecycle gate requires state.jsonl to show
+        // active. The real TS session creates both before agents connect —
+        // the test fixture must mirror that (oracle over tautology: derive
+        // inputs from the real wiring).
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"
+            {
+              "id": "test-session",
+              "agents": [
+                { "name": "Alpha" },
+                { "name": "Beta" },
+                { "name": "Gamma" }
+              ]
+            }
+            "#,
+        )
+        .unwrap();
+        // state.jsonl: fresh session starts in Forming, then transitions to
+        // Active when the TS session starts (TS setTeamState active at
+        // createTeam). Mirror: Forming -> Active.
+        std::fs::write(
+            dir.path().join("state.jsonl"),
+            r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+"#,
+        )
+        .unwrap();
         let socket_path = dir.path().join("write.sock");
         let _ = std::fs::remove_file(&socket_path);
         let child = Command::new("target/debug/pi-teammode-core")
@@ -38,9 +66,20 @@ impl TestSession {
     fn send(&self, stream: &mut UnixStream, msg: &str) -> serde_json::Value {
         writeln!(stream, "{}", msg).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut response = String::new();
-        reader.read_line(&mut response).unwrap();
-        serde_json::from_str(&response).unwrap()
+        // Round 110 fix: drain async pushes (inbox_write etc.) until the
+        // actual RESPONSE arrives. Consensus side effects push notifications
+        // to agent sockets asynchronously; a single read_line can consume a
+        // push instead of the reply (mirrors how the TS extension routes
+        // socket lines by op).
+        loop {
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&response).unwrap();
+            if v.get("ok").is_some() {
+                return v;
+            }
+            // Skip pushes (e.g. {"op":"inbox_write",...}) — keep reading.
+        }
     }
 
     fn consensus_file(&self) -> String {
@@ -69,19 +108,43 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     let resp = session.send(&mut gamma, r#"{"op":"subscribe","agent":"Gamma"}"#);
     assert!(resp["ok"].as_bool().unwrap(), "Gamma subscribe");
 
-    // Phase 2: Round 1 — all converge
+    // Phase 2: Round 1 — all converge. FINAL_CALL issued first; consensus
+    // declared after the 5s dissent window (D6 protocol). Wait for the
+    // delayed re-check to fire.
     session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
     session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
     session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"converged"}"#);
 
-    let content = session.consensus_file();
-    assert!(content.contains("consensus_reached"), "Round 1 must reach consensus");
+    // Wait for consensus_reached (re-check fires ~5.5s after FINAL_CALL)
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.contains("consensus_reached") && content.contains("\"round\":1") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(content.contains("consensus_reached"), "Round 1 must reach consensus (after FINAL_CALL window)");
     assert!(content.contains("\"round\":1"), "Round 1 consensus event");
 
     // Phase 3: Health check
     let state = session.send(&mut alpha, r#"{"op":"get_state"}"#);
     assert!(state["ok"].as_bool().unwrap());
     assert!(state["message"].as_str().unwrap().contains("uptime"));
+
+    // Round 110 lifecycle gate: votes outside ACTIVE are rejected. After
+    // round-1 consensus the session is converged — the real TS session
+    // returns to active after summary+verification (or user action).
+    // Mirror: converged -> active, then round 2 votes are accepted.
+    std::fs::write(
+        session.dir.path().join("state.jsonl"),
+        r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+{"type":"state_transition","from":"active","to":"converged","ts":2}
+{"type":"state_transition","from":"converged","to":"active","ts":3}
+"#,
+    )
+    .unwrap();
 
     // Phase 4: Round 2 — 2 converge, 1 dissents
     session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
@@ -90,6 +153,19 @@ fn session_multi_round_converge_dissent_and_vote_change() {
 
     let content = session.consensus_file();
     assert!(content.contains("needs_discussion"), "Round 2 must be needs_discussion");
+
+    // Round 2 dissent → session returns to active (needs_discussion outcome
+    // emits SetTeamState active). Mirror the transition before round 3.
+    std::fs::write(
+        session.dir.path().join("state.jsonl"),
+        r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+{"type":"state_transition","from":"active","to":"converged","ts":2}
+{"type":"state_transition","from":"converged","to":"active","ts":3}
+{"type":"state_transition","from":"active","to":"converged","ts":4}
+{"type":"state_transition","from":"converged","to":"active","ts":5}
+"#,
+    )
+    .unwrap();
 
     // Phase 5: Round 3 — vote change (dissent → converge)
     session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"needs_discussion"}"#);
@@ -101,7 +177,17 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
     session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
 
-    let content = session.consensus_file();
+    // Round 3 all converge → FINAL_CALL → 5s window → consensus. Wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        let count = content.matches("consensus_reached").count();
+        if count >= 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
     let count = content.matches("consensus_reached").count();
     assert!(count >= 3, "Expected 3+ consensus_reached events (one per round), got {}", count);
 

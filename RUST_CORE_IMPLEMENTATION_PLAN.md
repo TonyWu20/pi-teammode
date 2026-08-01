@@ -342,26 +342,40 @@ Agent → JSON → Rust deserialize → match op → handler → Result<ServerRe
 
 Every path produces a structured response. The `?` operator propagates errors. No `catch {}` equivalent exists in Rust.
 
-#### TS Integration (~50 lines)
+#### TS Integration — Marker-Only Rust Activation (~22 lines, Rounds 39-41, team-ms7fouqk)
 
 ```typescript
-// In startWriteServer(): spawn Rust sidecar, connect, fall back to TS if unavailable
-async function spawnRustCore(session: TeamSession): Promise<boolean> {
-    const child = spawn("pi-teammode-core", [
-        "--whiteboard-dir", session.whiteboardDir,
-        "--socket-path", socketPath(session),
-    ]);
-    // Wait for socket to appear (max 2s)
-    for (let i = 0; i < 20; i++) {
-        if (fs.existsSync(socketPath(session))) return true;
-        await sleep(100);
-    }
-    child.kill();
-    return false;  // fall back to TS handlers
+// paths.ts
+function rustMarkerPath(cwd: string): string {
+  return path.join(teamSessionsDir(cwd), ".rust-active");
 }
+
+// team-manager.ts — createTeam + resumeSession (replaces env read):
+const rustActive = fs.existsSync(rustMarkerPath(ctx.cwd));
+
+// index.ts — /team rust on|off|(status):
+//   on:  write marker file
+//   off: delete marker (emergency escape hatch only)
+//   bare: report state
 ```
 
-**Migration**: 4-step incremental routing — Step 1: vote operations → Rust. Step 2: summary_verify → Rust. Step 3: topic_write, whiteboard_write → Rust. Step 4: remaining ops. TS fallback handles every operation when Rust is unavailable.
+**Design decisions (Rounds 39-41, conductor-driven)**:
+- **Marker file over env var**: no launch-time snapshot problem, no restart, survives /reload (disk)
+- **Marker over JSON config**: fs.existsSync — zero parse-failure mode; migrate to JSON later if more keys needed
+- **Read fresh at each createTeam/resumeSession call**: "whether start or resume, it applies the config"
+- **ONE-WAY adoption (conductor, topic 239)**: "Live flip is not on my roadmap. Once we run on Rust, it is forever." — no live-flip code, no socket handoff, no probe-on-toggle
+- **`/team rust off` retained** as emergency escape hatch only (delete marker + restart)
+- **Scope B (live mid-session flip) is DEAD**: the 6-line handoff (close TS server → unlink → spawn → probe) will never be built
+
+**Startup flow (unchanged from socket-swap, Rounds 33-38)**:
+```
+/team start|resume → startWriteServer → rustActive? (marker)
+  ├─ true:  startRustCore → spawn + 3s probe (get_state) → Rust binds write.sock
+  │         child.on('exit') → logError → unlink → TS rebinds (fallback)
+  └─ false: startTSWriteServer (proven TS path)
+```
+
+**Safety (Rounds 37-38)**: PID file kill-stale before spawn; Rust /proc self-protection (server mode only); no-double-swap rule.
 
 #### Edge Cases & Failure Modes
 
@@ -739,7 +753,7 @@ This is the fundamental justification for Phase 1. TypeScript makes good error h
 | **1.5** | 11 rounds (actual) | Phase 1 stable | 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 resolved. |
 | **2** | 3-5 days (est.) | Phase 1.5 complete | SessionState enum + StateTransition events + FSM gating + health check + shadow diff + 7 transition tests. |
 | **2.5** | in progress (Rounds 32-33) | Phase 2 live validated + replay tests | **Full op parity**: Rust executes all 7 ops (notify no-op fix, topic_write, whiteboard_write, summary_verify + typed FSM). ~240 lines + parity oracle tests. |
-| **3** | 2-3 days (est.) | Phase 2.5 stable, health check field-tested | Full Rust dispatch + TS rewiring to Rust socket. |
+| **3** | 2-3 days (est.) | Phase 2.5 stable, health check field-tested | Full Rust dispatch + TS rewiring (marker-only activation, one-way adoption). Rewiring implemented (Rounds 36-38): socket-swap + child.on('exit') fallback + PID guards. Env-free marker config pending (Round 41). |
 
 **Phase 1 Gate 1**: ✅ PASSED — latency 15-25× below 5ms threshold.
 **Phase 1.5 Status**: ✅ COMPLETE — team-ms76sc2j, 6 fixes, 4 tests, FP-004 resolved.
@@ -901,7 +915,7 @@ pi-teammode/
 - **Phase 1.5 complete.** ✅ 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 fully resolved after 9-round adversarial review.
 - **Phase 2 in progress.** ✅ Gate cleared. Real type-state FSM (per-state impl blocks + marker traits, not cosmetic PhantomData). 37 arcs (36+1 waiting_for_user→executing). FINAL_CALL in consensus engine. Separate event streams (consensus.jsonl + state.jsonl) per D1 revert. Two-stage gate (observer now, enforcer after FINAL_CALL). Shadow cross-validation with memoized reader + --state-jsonl. Socket collision prevention. Anti-placebo audit passed. ~600 lines Rust + ~25 lines TS. Team-ms7fouqk, 21+4 rounds, 8 decisions + real type-state converged.
 - **Phase 2.5 in progress.** ✅ Conductor blessed Rust-core vision: all core ops through Rust; TS shrinks to Pi glue/dashboard/tmux. Full op parity (~240 lines): notify no-op fix, topic_write, whiteboard_write, summary_verify + typed FSM. Parity oracle tests. Phase 1 file-ownership decision superseded. 4 gaps + replyTo wire bug found by conductor's "is the socket battlefield-tested?" question.
-- **Phase 3 deferred.** Gated on Phase 2.5 stable + health check field-tested. Full Rust dispatch + TS rewiring.
+- **Phase 3 deferred.** Gated on Phase 2.5 stable + health check field-tested. Full Rust dispatch + TS rewiring. Rewiring design implemented (Rounds 33-38): socket-swap, child.on('exit') fallback, no-double-swap, PID guard, /proc self-protection. Env-free marker activation designed (Rounds 39-41): /team rust on|off, one-way adoption per conductor ("once Rust, forever"), no live-flip.
 - **Distribution**: Hybrid model — prebuilt binaries (4 platforms) + Nix flake with fenix + PATH fallback. Rust binary optional, TS fallback always works.
 - **14 FPs documented.** 4 preventions + 4 mitigations + 4 unchanged + 2 new (FP-004 extended, FP-014).
 - **25 attack vectors** identified and resolved across 11 rounds of adversarial review (team-ms76sc2j). 4 original Phase 2 components killed, 7 replaced.
