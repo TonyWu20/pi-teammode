@@ -14,7 +14,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createServer, type Socket } from "node:net";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type AgentConfig, type AgentRole, type TeamSession, type TeamState, TransitionError, RecoveryHint } from "./types.ts";
+import {
+  type AgentConfig,
+  type AgentRole,
+  type TeamSession,
+  type TeamState,
+  TransitionError,
+  RecoveryHint,
+} from "./types.ts";
 import { logError, classifyError } from "./errors.ts";
 import { buildSystemPrompt } from "./agent-prompt.ts";
 import * as P from "./paths.ts";
@@ -34,19 +41,21 @@ const ROLE_DEFAULTS: Record<
   { modelHint: string; thinkingLevel: string; description: string }
 > = {
   thinker: {
-    modelHint: "deepseek/deepseek-v4-pro",
-    thinkingLevel: "high",
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "xhigh",
     description: "Deep analyst: researches, analyzes, and proposes solutions",
   },
   critic: {
-    modelHint: "deepseek/deepseek-v4-pro",
-    thinkingLevel: "high",
-    description: "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "xhigh",
+    description:
+      "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
   },
   executor: {
     modelHint: "deepseek/deepseek-v4-flash",
-    thinkingLevel: "medium",
-    description: "Executor: validates ideas by running code, tests, and gathering data",
+    thinkingLevel: "xhigh",
+    description:
+      "Executor: validates ideas by running code, tests, and gathering data",
   },
 };
 
@@ -56,8 +65,12 @@ var sessions = new Map<string, TeamSession>();
 var conductorApi: any = null; // stored reference for watcher notifications
 var conductorCtx: any = null; // stored reference for status updates
 
-export function setConductorApi(api: any): void { conductorApi = api; }
-export function setConductorCtx(ctx: any): void { conductorCtx = ctx; }
+export function setConductorApi(api: any): void {
+  conductorApi = api;
+}
+export function setConductorCtx(ctx: any): void {
+  conductorCtx = ctx;
+}
 
 export function getSession(id: string): TeamSession | undefined {
   return sessions.get(id);
@@ -69,8 +82,16 @@ export function listSessions(): TeamSession[] {
 // ── Session creation ───────────────────────────────────────
 
 const AGENT_NAMES = [
-  "Alpha", "Beta", "Gamma", "Delta", "Epsilon",
-  "Zeta", "Eta", "Theta", "Iota", "Kappa",
+  "Alpha",
+  "Beta",
+  "Gamma",
+  "Delta",
+  "Epsilon",
+  "Zeta",
+  "Eta",
+  "Theta",
+  "Iota",
+  "Kappa",
 ];
 
 // Track which agent most recently wrote each file (for notifications)
@@ -134,9 +155,12 @@ export async function createTeam(
 
   // Configure tmux pane border display
   spawnSync("tmux", ["set-option", "-g", "pane-border-status", "bottom"]);
-  spawnSync("tmux", ["set-option", "-g", "pane-border-format",
+  spawnSync("tmux", [
+    "set-option",
+    "-g",
+    "pane-border-format",
     "#[fg=#{?#{==:#{@pi_role},thinker},cyan,#{?#{==:#{@pi_role},critic},yellow,green}}]" +
-    "#{@pi_role} (#{@pi_name})#[default]"
+      "#{@pi_role} (#{@pi_name})#[default]",
   ]);
 
   // Spawn agents in tmux panes
@@ -180,12 +204,21 @@ async function launchAgentPane(
 
   // Write system prompt
   const systemPrompt = buildSystemPrompt(agent, session);
-  const promptFile = path.join(P.sessionDir(cwd, session.id), `prompt-${agent.name}.md`);
+  const promptFile = path.join(
+    P.sessionDir(cwd, session.id),
+    `prompt-${agent.name}.md`,
+  );
   fs.writeFileSync(promptFile, systemPrompt, "utf-8");
 
   // Write launch script
-  const launchScript = path.join(P.sessionDir(cwd, session.id), `launch-${agent.name}.sh`);
-  const sessionFile = path.join(P.sessionDir(cwd, session.id), `agent-${agent.name}.jsonl`);
+  const launchScript = path.join(
+    P.sessionDir(cwd, session.id),
+    `launch-${agent.name}.sh`,
+  );
+  const sessionFile = path.join(
+    P.sessionDir(cwd, session.id),
+    `agent-${agent.name}.jsonl`,
+  );
   const modelFlag = agent.model ? `--model ${agent.model}` : "";
 
   const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
@@ -226,8 +259,9 @@ exec ${piBin} \\
   );
 
   // Write inbox message
-  const inboxText = opts?.welcomeMessage
-    ?? `Welcome! Read the whiteboard at \`${session.whiteboardDir}/whiteboard.md\` and start contributing your analysis on: ${session.topic}`;
+  const inboxText =
+    opts?.welcomeMessage ??
+    `Welcome! Read the whiteboard at \`${session.whiteboardDir}/whiteboard.md\` and start contributing your analysis on: ${session.topic}`;
   writeInbox(session, agent.name, {
     from: "conductor",
     text: inboxText,
@@ -258,7 +292,7 @@ function findPiBinary(): string {
   const candidates = [
     process.execPath, // if running as pi binary itself
   ];
-  
+
   // Try to find pi via which/command
   try {
     const result = spawnSync("which", ["pi"], { encoding: "utf-8" });
@@ -269,7 +303,11 @@ function findPiBinary(): string {
 
   // Try nix store path
   try {
-    const nixResult = spawnSync("sh", ["-c", "ls -d /nix/store/*pi*/bin/pi 2>/dev/null | head -1"], { encoding: "utf-8" });
+    const nixResult = spawnSync(
+      "sh",
+      ["-c", "ls -d /nix/store/*pi*/bin/pi 2>/dev/null | head -1"],
+      { encoding: "utf-8" },
+    );
     if (nixResult.status === 0 && nixResult.stdout.trim()) {
       return nixResult.stdout.trim();
     }
@@ -303,10 +341,18 @@ export function writeInbox(
       msgs = JSON.parse(fs.readFileSync(filePath, "utf-8"));
     } catch (err) {
       // P0-8: Log corruption, preserve backup before overwriting
-      logError(process.cwd(), session.id, { code: "INBOX_CORRUPT_BACKUP", message: `Corrupted inbox for ${agentName}, backing up: ${String(err)}`, recovery: RecoveryHint.Correct, context: "writeInbox", agent: agentName });
+      logError(process.cwd(), session.id, {
+        code: "INBOX_CORRUPT_BACKUP",
+        message: `Corrupted inbox for ${agentName}, backing up: ${String(err)}`,
+        recovery: RecoveryHint.Correct,
+        context: "writeInbox",
+        agent: agentName,
+      });
       try {
         fs.renameSync(filePath, filePath + `.corrupted-${Date.now()}`);
-      } catch { /* rename failed, will overwrite */ }
+      } catch {
+        /* rename failed, will overwrite */
+      }
     }
   }
   msgs.push(message);
@@ -331,7 +377,13 @@ export function readInbox(
     }
     return all;
   } catch (err) {
-    logError(process.cwd(), session.id, { code: "INBOX_CORRUPT_READ", message: `Corrupted inbox read for ${agentName}: ${String(err)}`, recovery: RecoveryHint.Correct, context: "readInbox", agent: agentName });
+    logError(process.cwd(), session.id, {
+      code: "INBOX_CORRUPT_READ",
+      message: `Corrupted inbox read for ${agentName}: ${String(err)}`,
+      recovery: RecoveryHint.Correct,
+      context: "readInbox",
+      agent: agentName,
+    });
     return [];
   }
 }
@@ -356,42 +408,49 @@ export function broadcastToAll(
 
 // ── Whiteboard watcher ─────────────────────────────────────
 
-function startWatcher(
-  session: TeamSession,
-  _ctx: ExtensionContext,
-): void {
+function startWatcher(session: TeamSession, _ctx: ExtensionContext): void {
   const dirToWatch = P.sessionDir(process.cwd(), session.id);
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   const changedFiles = new Set<string>();
 
   try {
-    const watcher = fs.watch(dirToWatch, { recursive: true }, (_event, filename) => {
-      if (!filename) return;
-      // Ignore inbox files, runtime status, pids, jsonl sessions
-      if (
-        filename.includes("inboxes/") ||
-        filename.includes("runtime/") ||
-        filename.endsWith(".pid") ||
-        filename.endsWith(".jsonl") ||
-        filename.endsWith(".sock") ||
-        filename === "consensus.json" ||
-        filename === "config.json"
-      ) return;
+    const watcher = fs.watch(
+      dirToWatch,
+      { recursive: true },
+      (_event, filename) => {
+        if (!filename) return;
+        // Ignore inbox files, runtime status, pids, jsonl sessions
+        if (
+          filename.includes("inboxes/") ||
+          filename.includes("runtime/") ||
+          filename.endsWith(".pid") ||
+          filename.endsWith(".jsonl") ||
+          filename.endsWith(".sock") ||
+          filename === "consensus.json" ||
+          filename === "config.json"
+        )
+          return;
 
-      changedFiles.add(filename);
+        changedFiles.add(filename);
 
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        const files = [...changedFiles];
-        changedFiles.clear();
-        handleChanges(session, files);
-      }, 1500);
-    });
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          const files = [...changedFiles];
+          changedFiles.clear();
+          handleChanges(session, files);
+        }, 1500);
+      },
+    );
 
     (session as any)._watcher = watcher;
   } catch (err) {
-    logError(process.cwd(), session.id, { code: "WATCHER_FAILED", message: `File watcher failed: ${String(err)}`, recovery: RecoveryHint.Escalate, context: "startWatcher" });
+    logError(process.cwd(), session.id, {
+      code: "WATCHER_FAILED",
+      message: `File watcher failed: ${String(err)}`,
+      recovery: RecoveryHint.Escalate,
+      context: "startWatcher",
+    });
   }
 }
 
@@ -410,7 +469,11 @@ async function handleChanges(
       const content = readFile(session, f);
       if (content && content.includes("consensus-trigger")) {
         // Reset stuck states before checking
-        if (session.state === "converged" || session.state === "summarizing" || session.state === "verifying") {
+        if (
+          session.state === "converged" ||
+          session.state === "summarizing" ||
+          session.state === "verifying"
+        ) {
           setTeamState(session, "active");
         }
         checkConsensus(session);
@@ -420,17 +483,33 @@ async function handleChanges(
   }
 
   // Check if summary was just written — cover initial write AND revision after REVISION_NEEDED
-  const hasNewSummary = changedFiles.some(f => /^summary(-\d+)?\.md$/.test(f));
-  if ((session.state === "summarizing" || session.state === "converged" || session.state === "active") && hasNewSummary) {
+  const hasNewSummary = changedFiles.some((f) =>
+    /^summary(-\d+)?\.md$/.test(f),
+  );
+  if (
+    (session.state === "summarizing" ||
+      session.state === "converged" ||
+      session.state === "active") &&
+    hasNewSummary
+  ) {
     // Alpha wrote or revised the summary — ask others to verify
     setTeamState(session, "verifying");
     updateWhiteboardStatus(session, "Verifying summary...");
-    if (conductorCtx) conductorCtx.ui.notify(`📝 Team ${session.id}: Summary written. Agents are verifying.`, "info");
+    if (conductorCtx)
+      conductorCtx.ui.notify(
+        `📝 Team ${session.id}: Summary written. Agents are verifying.`,
+        "info",
+      );
 
     // Resolve the round from consensus events for the correct summary path
     const events = readConsensusEvents(session);
-    const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
-    const summaryRound = lastConsensus && lastConsensus.type === "consensus_reached" ? lastConsensus.round : 1;
+    const lastConsensus = [...events]
+      .reverse()
+      .find((e) => e.type === "consensus_reached");
+    const summaryRound =
+      lastConsensus && lastConsensus.type === "consensus_reached"
+        ? lastConsensus.round
+        : 1;
     const summaryFile = `summary-${summaryRound}.md`;
 
     for (let i = 1; i < session.agents.length; i++) {
@@ -446,7 +525,9 @@ async function handleChanges(
   // Check verification progress whenever any summary file changes (catches VERIFY votes
   // that agents append during the "verifying" phase, where state != "summarizing")
   // Bug #8: was only checking "summary.md" — missed round-specific summary-N.md files
-  const hasSummaryChange = changedFiles.some(f => /^summary(-\d+)?\.md$/.test(f));
+  const hasSummaryChange = changedFiles.some((f) =>
+    /^summary(-\d+)?\.md$/.test(f),
+  );
   if (hasSummaryChange) {
     checkVerificationComplete(session);
   }
@@ -465,7 +546,10 @@ async function handleChanges(
       // P0-6: Anchor to line-start to prevent matching inside code blocks
       let m = content.match(/^\*\*Author\*\*:\s*(.+)/m);
       if (!m) m = content.match(/^#{1,2}\s*\[([^\]]+)\]/m);
-      if (m) { author = m[1]; break; }
+      if (m) {
+        author = m[1];
+        break;
+      }
     }
   }
 
@@ -505,12 +589,20 @@ function parseAndProcess(
   const waitingMatch = content.match(/\[\[WAITING_FOR_USER:\s*(.+?)\]\]/);
   if (waitingMatch && session.state === "active") {
     setTeamState(session, "waiting_for_user");
-    updateWhiteboardStatus(session, `Awaiting user input: ${waitingMatch[1].trim()}`);
+    updateWhiteboardStatus(
+      session,
+      `Awaiting user input: ${waitingMatch[1].trim()}`,
+    );
     if (conductorCtx) {
-      conductorCtx.ui.notify(`⏳ Team ${session.id}: ${author} is waiting for your input: ${waitingMatch[1].trim()}`, "info");
+      conductorCtx.ui.notify(
+        `⏳ Team ${session.id}: ${author} is waiting for your input: ${waitingMatch[1].trim()}`,
+        "info",
+      );
     }
     // Broadcast to other agents so they know to pause
-    broadcastToAll(session, "conductor",
+    broadcastToAll(
+      session,
+      "conductor",
       `⏳ ${author} asked the user a question: ${waitingMatch[1].trim()}. All progress on related matters is blocked until the user responds. Do NOT proceed — wait.`,
     );
     return; // do NOT process votes/consensus while waiting
@@ -522,9 +614,14 @@ function parseAndProcess(
     setTeamState(session, "active");
     updateWhiteboardStatus(session, "Active (user responded)");
     if (conductorCtx) {
-      conductorCtx.ui.notify(`✅ Team ${session.id}: User responded. Resuming discussion.`, "info");
+      conductorCtx.ui.notify(
+        `✅ Team ${session.id}: User responded. Resuming discussion.`,
+        "info",
+      );
     }
-    broadcastToAll(session, "conductor",
+    broadcastToAll(
+      session,
+      "conductor",
       "✅ The user has responded to the pending question. Resume work.",
     );
     return;
@@ -536,7 +633,8 @@ function parseAndProcess(
   // Votes are now delivered via the team_vote tool over the Unix socket.
 
   // Parse spawn proposals (tolerate markdown formatting)
-  const spawnRegex = /[*_]{0,2}\[\[PROPOSE:\s*SPAWN\s+(\w+)\s*"([^"]+)"\]\][*_]{0,2}/gi;
+  const spawnRegex =
+    /[*_]{0,2}\[\[PROPOSE:\s*SPAWN\s+(\w+)\s*"([^"]+)"\]\][*_]{0,2}/gi;
   let spawnMatch;
   while ((spawnMatch = spawnRegex.exec(content)) !== null) {
     const role = spawnMatch[1] as AgentRole;
@@ -559,7 +657,9 @@ function setTeamState(session: TeamSession, state: TeamState): void {
   }
   // Persist to config.json first
   try {
-    const cfg = JSON.parse(fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"));
+    const cfg = JSON.parse(
+      fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"),
+    );
     cfg.state = state;
     // Sync designatedImplementer if execute/release functions called this
     if (state === "executing" && session.designatedImplementer) {
@@ -568,16 +668,23 @@ function setTeamState(session: TeamSession, state: TeamState): void {
       cfg.designatedImplementer = null;
     }
     // Phase 0 item #5: append-only state event before snapshot write (atomic audit trail)
-    const stateEvent = JSON.stringify({
-      type: "state_transition",
-      from: prev,
-      to: state,
-      ts: Date.now(),
-    }) + "\n";
-    const stateJsonlPath = P.consensusJsonlPath(process.cwd(), session.id);
+    const stateEvent =
+      JSON.stringify({
+        type: "state_transition",
+        from: prev,
+        to: state,
+        ts: Date.now(),
+      }) + "\n";
+    const stateJsonlPath = path.join(
+      P.sessionDir(process.cwd(), session.id),
+      "state.jsonl",
+    );
     fs.appendFileSync(stateJsonlPath, stateEvent);
 
-    writeFileAtomic(P.configPath(process.cwd(), session.id), JSON.stringify(cfg, null, 2));
+    writeFileAtomic(
+      P.configPath(process.cwd(), session.id),
+      JSON.stringify(cfg, null, 2),
+    );
     // Update in-memory state only after persistence succeeds
     session.state = state;
   } catch (e) {
@@ -595,9 +702,17 @@ function setTeamState(session: TeamSession, state: TeamState): void {
     if (state === "forming" || state === "complete" || state === "stopped") {
       conductorCtx.ui.setStatus("teammode", undefined);
     } else {
-      const suffix = state === "executing" ? ` · implementer: ${session.designatedImplementer || "?"}` : "";
-      conductorCtx.ui.setStatus("teammode",
-        conductorCtx.ui.theme.fg("accent", `👥 ${session.agents.length} agents · ${state}${suffix}`));
+      const suffix =
+        state === "executing"
+          ? ` · implementer: ${session.designatedImplementer || "?"}`
+          : "";
+      conductorCtx.ui.setStatus(
+        "teammode",
+        conductorCtx.ui.theme.fg(
+          "accent",
+          `👥 ${session.agents.length} agents · ${state}${suffix}`,
+        ),
+      );
     }
   }
   notifyDashboard(session);
@@ -607,11 +722,25 @@ function setTeamState(session: TeamSession, state: TeamState): void {
 // Each state lists its allowed next states. Invalid transitions throw TransitionError.
 const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
   forming: ["active", "stopped", "forming"],
-  active: ["converged", "waiting_for_user", "executing", "stopped", "verifying", "active"],
+  active: [
+    "converged",
+    "waiting_for_user",
+    "executing",
+    "stopped",
+    "verifying",
+    "active",
+  ],
   converged: ["summarizing", "verifying", "active", "stopped", "converged"],
-  waiting_for_user: ["active", "stopped", "waiting_for_user"],
+  waiting_for_user: ["active", "executing", "stopped", "waiting_for_user"],
   summarizing: ["verifying", "active", "stopped", "summarizing"],
-  verifying: ["complete", "active", "executing", "stopped", "waiting_for_user", "verifying"],
+  verifying: [
+    "complete",
+    "active",
+    "executing",
+    "stopped",
+    "waiting_for_user",
+    "verifying",
+  ],
   executing: ["active", "stopped", "executing"],
   complete: ["active", "executing", "stopped", "complete"],
   stopped: ["active", "stopped"],
@@ -626,7 +755,11 @@ function isValidTransition(current: TeamState, next: TeamState): boolean {
 }
 
 /** Set the designated implementer and enter executing state */
-export function setDesignatedImplementer(session: TeamSession, agentName: string, message?: string): void {
+export function setDesignatedImplementer(
+  session: TeamSession,
+  agentName: string,
+  message?: string,
+): void {
   // Block execution during active consensus transitions.
   // Allow during "verifying" — human may need to designate implementer to fix bugs.
   if (session.state === "summarizing" || session.state === "converged") {
@@ -636,7 +769,8 @@ export function setDesignatedImplementer(session: TeamSession, agentName: string
       recovery: RecoveryHint.Correct,
       context: "setDesignatedImplementer",
       agent: agentName,
-      suggestion: "Wait for the current phase to complete, or use /team lock to return to active.",
+      suggestion:
+        "Wait for the current phase to complete, or use /team lock to return to active.",
     });
     return;
   }
@@ -648,16 +782,20 @@ export function setDesignatedImplementer(session: TeamSession, agentName: string
   setTeamState(session, "executing");
   // Record in append-only timeline
   appendConsensusEvent(session, {
-    type: "execution_begin", agent: agentName, ts: Date.now(),
+    type: "execution_begin",
+    agent: agentName,
+    ts: Date.now(),
   });
   // Broadcast to all agents
   const now = new Date().toISOString();
   for (const agent of session.agents) {
-    const text = agent.name === agentName
-      ? (message
-        ? `🔨 You are now the designated implementer. Do not edit project files unless you are ${agentName}.\n\n📋 Conductor's instructions: ${message}`
-        : `🔨 You are now the designated implementer. Do not edit project files unless you are ${agentName}.`)
-      : `🔨 ${agentName} is now the designated implementer. Do not edit project files unless you are ${agentName}.`;
+    const text =
+      agent.name === agentName
+        ? message
+          ? `🔨 You are now the designated implementer. Do not edit project files unless you are ${agentName}.\n\n📋 Conductor's instructions: ${message}`
+          : `🔨 You are now the designated implementer. Do not edit project files unless you are ${agentName}.`
+        : `🔨 ${agentName} is now the designated implementer. Do not edit project files unless you are ${agentName}.` +
+          (message ? `\n\n📋 Mission: ${message}` : "");
     writeInbox(session, agent.name, {
       from: "conductor",
       text,
@@ -682,7 +820,9 @@ export function clearDesignatedImplementer(session: TeamSession): void {
   setTeamState(session, "active");
   // Record in append-only timeline
   appendConsensusEvent(session, {
-    type: "execution_end", agent: releasedName, ts: Date.now(),
+    type: "execution_end",
+    agent: releasedName,
+    ts: Date.now(),
   });
   // Broadcast to all agents
   const now = new Date().toISOString();
@@ -719,9 +859,12 @@ function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
       for (const v of legacy.votes || []) {
         if (v.agent && v.type && agentNames.has(v.agent)) {
           events.push({
-            type: "vote", round: 1, agent: v.agent,
+            type: "vote",
+            round: 1,
+            agent: v.agent,
             vote: v.type === "converged" ? "converged" : "needs_discussion",
-            reason: v.reason, ts: v.timestamp || Date.now(),
+            reason: v.reason,
+            ts: v.timestamp || Date.now(),
           });
         }
       }
@@ -731,28 +874,52 @@ function readConsensusEvents(session: TeamSession): ConsensusEvent[] {
       // Rename legacy file
       fs.renameSync(legacyPath, legacyPath + ".bak");
     } catch (err) {
-      logError(process.cwd(), session.id, { code: "CONSENSUS_MIGRATION_FAILED", message: `Consensus migration failed, keeping legacy data: ${String(err)}`, recovery: RecoveryHint.Correct, context: "readConsensusEvents" });
+      logError(process.cwd(), session.id, {
+        code: "CONSENSUS_MIGRATION_FAILED",
+        message: `Consensus migration failed, keeping legacy data: ${String(err)}`,
+        recovery: RecoveryHint.Correct,
+        context: "readConsensusEvents",
+      });
     }
   }
 
   if (!fs.existsSync(jsonlPath)) return [];
   try {
     const content = fs.readFileSync(jsonlPath, "utf-8");
-    return content.split("\n").filter(Boolean).map((line) => {
-      try { return JSON.parse(line) as ConsensusEvent; } catch (err) {
-        // P0-10: Log corrupt lines instead of silently dropping votes
-        logError(process.cwd(), session.id, { code: "CONSENSUS_EVENT_CORRUPT", message: `Corrupted consensus event line: ${line.slice(0, 200)}`, recovery: RecoveryHint.Correct, context: "readConsensusEvents" });
-        return null;
-      }
-    }).filter(Boolean) as ConsensusEvent[];
+    return content
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          return JSON.parse(line) as ConsensusEvent;
+        } catch (err) {
+          // P0-10: Log corrupt lines instead of silently dropping votes
+          logError(process.cwd(), session.id, {
+            code: "CONSENSUS_EVENT_CORRUPT",
+            message: `Corrupted consensus event line: ${line.slice(0, 200)}`,
+            recovery: RecoveryHint.Correct,
+            context: "readConsensusEvents",
+          });
+          return null;
+        }
+      })
+      .filter(Boolean) as ConsensusEvent[];
   } catch (err) {
-    logError(process.cwd(), session.id, { code: "CONSENSUS_READ_FAILED", message: `Cannot read consensus events: ${String(err)}`, recovery: RecoveryHint.Retry, context: "readConsensusEvents" });
+    logError(process.cwd(), session.id, {
+      code: "CONSENSUS_READ_FAILED",
+      message: `Cannot read consensus events: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readConsensusEvents",
+    });
     return [];
   }
 }
 
 /** Append one event to consensus.jsonl */
-function appendConsensusEvent(session: TeamSession, event: ConsensusEvent): void {
+function appendConsensusEvent(
+  session: TeamSession,
+  event: ConsensusEvent,
+): void {
   const jsonlPath = P.consensusJsonlPath(process.cwd(), session.id);
   // Ensure directory exists
   const dir = path.dirname(jsonlPath);
@@ -772,25 +939,36 @@ function getCurrentRound(session: TeamSession): number {
   }
   // If latest event for maxRound is consensus_reached, start new round
   const roundEvents = events.filter((e) => (e as any).round === maxRound);
-  const hasConsensusReached = roundEvents.some((e) => e.type === "consensus_reached");
+  const hasConsensusReached = roundEvents.some(
+    (e) => e.type === "consensus_reached",
+  );
   if (hasConsensusReached) return maxRound + 1;
   if (maxRound === 0) return 1;
   return maxRound;
 }
 
 /** Get votes for a specific round, filtered by valid agent names, deduped to latest per agent */
-function getRoundVotes(session: TeamSession, round: number): { agent: string; vote: "converged" | "needs_discussion"; reason?: string; ts: number }[] {
+function getRoundVotes(
+  session: TeamSession,
+  round: number,
+): {
+  agent: string;
+  vote: "converged" | "needs_discussion";
+  reason?: string;
+  ts: number;
+}[] {
   const events = readConsensusEvents(session);
   const agentNames = new Set(session.agents.map((a) => a.name));
   // Get all valid votes for this round
   const allVotes = events
-    .filter((e): e is ConsensusEvent & { type: "vote" } =>
-      e.type === "vote" && (e as any).round === round
+    .filter(
+      (e): e is ConsensusEvent & { type: "vote" } =>
+        e.type === "vote" && (e as any).round === round,
     )
     .filter((e) => agentNames.has(e.agent))
     .map((e) => ({ agent: e.agent, vote: e.vote, reason: e.reason, ts: e.ts }));
   // Dedup: keep only latest vote per agent (append-only friendly)
-  const latestPerAgent = new Map<string, typeof allVotes[0]>();
+  const latestPerAgent = new Map<string, (typeof allVotes)[0]>();
   for (const v of allVotes) {
     const existing = latestPerAgent.get(v.agent);
     if (!existing || v.ts > existing.ts) {
@@ -802,11 +980,17 @@ function getRoundVotes(session: TeamSession, round: number): { agent: string; vo
 
 function recordVoteInternal(
   session: TeamSession,
-  vote: { agent: string; type: "converged" | "needs_discussion"; timestamp: number; reason?: string }
+  vote: {
+    agent: string;
+    type: "converged" | "needs_discussion";
+    timestamp: number;
+    reason?: string;
+  },
 ): void {
   const round = getCurrentRound(session);
   appendConsensusEvent(session, {
-    type: "vote", round,
+    type: "vote",
+    round,
     agent: vote.agent,
     vote: vote.type === "converged" ? "converged" : "needs_discussion",
     reason: vote.reason,
@@ -823,21 +1007,30 @@ function proposeSpawnInternal(
   reason: string,
 ): void {
   // Delegate to existing logic — spawn proposals use separate file
-  const spawnPath = P.consensusPath(process.cwd(), session.id).replace(".json", "-spawns.json");
+  const spawnPath = P.consensusPath(process.cwd(), session.id).replace(
+    ".json",
+    "-spawns.json",
+  );
   let spawns: any[] = [];
-  try { spawns = JSON.parse(fs.readFileSync(spawnPath, "utf-8")); } catch {}
+  try {
+    spawns = JSON.parse(fs.readFileSync(spawnPath, "utf-8"));
+  } catch {}
   const proposal = {
     id: `spawn-${Date.now().toString(36)}`,
-    proposedBy, role, reason,
+    proposedBy,
+    role,
+    reason,
     votes: {} as Record<string, string>,
     status: "pending",
   };
   spawns.push(proposal);
   writeFileAtomic(spawnPath, JSON.stringify(spawns, null, 2));
 
-  broadcastToAll(session, "conductor",
+  broadcastToAll(
+    session,
+    "conductor",
     `**${proposedBy}** proposes spawning a new **${role}** agent. Reason: ${reason}. ` +
-    `Vote by writing [[APPROVE_SPAWN: ${proposal.id}]] or [[REJECT_SPAWN: ${proposal.id}]] with your reasoning.`
+      `Vote by writing [[APPROVE_SPAWN: ${proposal.id}]] or [[REJECT_SPAWN: ${proposal.id}]] with your reasoning.`,
   );
 }
 
@@ -846,10 +1039,14 @@ function checkConsensus(session: TeamSession): void {
   // Must be checked BEFORE the active-only guard.
   if (session.state === "summarizing") {
     const events = readConsensusEvents(session);
-    const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+    const lastConsensus = [...events]
+      .reverse()
+      .find((e) => e.type === "consensus_reached");
     if (lastConsensus && lastConsensus.type === "consensus_reached") {
       const summaryFile = `summary-${lastConsensus.round}.md`;
-      const summaryExists = fs.existsSync(path.join(session.whiteboardDir, summaryFile));
+      const summaryExists = fs.existsSync(
+        path.join(session.whiteboardDir, summaryFile),
+      );
       const elapsed = Date.now() - lastConsensus.ts;
       if (!summaryExists) {
         // Nudge Alpha at 30s
@@ -857,14 +1054,22 @@ function checkConsensus(session: TeamSession): void {
           writeInbox(session, session.agents[0].name, {
             from: "conductor",
             text: `⏰ Reminder: you are the initiator for round ${lastConsensus.round}. Please write the summary to \`summary-${lastConsensus.round}.md\`.`,
-            timestamp: new Date().toISOString(), read: false,
+            timestamp: new Date().toISOString(),
+            read: false,
           });
         }
         // Auto-recover at 60s
         if (elapsed > 60_000) {
           setTeamState(session, "active");
-          updateWhiteboardStatus(session, `Active (round ${lastConsensus.round} summary skipped — resuming discussion)`);
-          if (conductorCtx) conductorCtx.ui.notify(`⏰ Auto-recovered: round ${lastConsensus.round} summary was never written. Resuming.`, "info");
+          updateWhiteboardStatus(
+            session,
+            `Active (round ${lastConsensus.round} summary skipped — resuming discussion)`,
+          );
+          if (conductorCtx)
+            conductorCtx.ui.notify(
+              `⏰ Auto-recovered: round ${lastConsensus.round} summary was never written. Resuming.`,
+              "info",
+            );
           return;
         }
       }
@@ -880,12 +1085,20 @@ function checkConsensus(session: TeamSession): void {
     if (needsDiscussion.length > 0) {
       // Escape hatch: agents disagree during verification — revert to active.
       setTeamState(session, "active");
-      updateWhiteboardStatus(session, `Active (verification aborted — ${needsDiscussion.length} dissenting vote(s))`);
-      broadcastToAll(session, "conductor",
-        `Verification aborted: ${needsDiscussion.map((v) => v.agent).join(", ")} voted needs_discussion. Resuming discussion.`
+      updateWhiteboardStatus(
+        session,
+        `Active (verification aborted — ${needsDiscussion.length} dissenting vote(s))`,
+      );
+      broadcastToAll(
+        session,
+        "conductor",
+        `Verification aborted: ${needsDiscussion.map((v) => v.agent).join(", ")} voted needs_discussion. Resuming discussion.`,
       );
       if (conductorCtx) {
-        conductorCtx.ui.notify(`🔄 Verification aborted — dissenting votes. Resuming discussion.`, "info");
+        conductorCtx.ui.notify(
+          `🔄 Verification aborted — dissenting votes. Resuming discussion.`,
+          "info",
+        );
       }
     }
     return;
@@ -908,16 +1121,21 @@ function checkConsensus(session: TeamSession): void {
   if (converged >= totalAgents) {
     if (!hasFinalCall) {
       // First time: issue FINAL_CALL event
-      appendConsensusEvent(session, { type: "final_call", round, ts: Date.now() });
+      appendConsensusEvent(session, {
+        type: "final_call",
+        round,
+        ts: Date.now(),
+      });
 
       // Broadcast to non-voters
-      const nonVoters = session.agents.filter((a) =>
-        !votes.some((v) => v.agent === a.name && v.vote === "converged")
+      const nonVoters = session.agents.filter(
+        (a) => !votes.some((v) => v.agent === a.name && v.vote === "converged"),
       );
       for (const agent of nonVoters) {
         writeInbox(session, agent.name, {
           from: "conductor",
-          text: `🎯 [[FINAL_CALL]] Consensus is building (${converged}/${totalAgents} converged) in round ${round}. ` +
+          text:
+            `🎯 [[FINAL_CALL]] Consensus is building (${converged}/${totalAgents} converged) in round ${round}. ` +
             `If you have a dissenting view, use the team_vote tool with needs_discussion immediately. ` +
             `No action needed if you agree.`,
           timestamp: new Date().toISOString(),
@@ -925,7 +1143,10 @@ function checkConsensus(session: TeamSession): void {
         });
       }
       if (conductorCtx) {
-        conductorCtx.ui.notify(`🎯 Team ${session.id}: FINAL_CALL issued for round ${round}.`, "info");
+        conductorCtx.ui.notify(
+          `🎯 Team ${session.id}: FINAL_CALL issued for round ${round}.`,
+          "info",
+        );
       }
       // Schedule re-check after FINAL_CALL wait period (Bug #5: without this,
       // if no further votes arrive after the 5s window, consensus never triggers)
@@ -941,21 +1162,29 @@ function checkConsensus(session: TeamSession): void {
 
     // Re-read votes — an agent might have voted NEEDS_DISCUSSION during the wait
     const votesAfterWait = getRoundVotes(session, round);
-    const needsDiscussionAfterWait = votesAfterWait.filter((v) => v.vote === "needs_discussion");
+    const needsDiscussionAfterWait = votesAfterWait.filter(
+      (v) => v.vote === "needs_discussion",
+    );
     if (needsDiscussionAfterWait.length > 0) {
       // Consensus voided — start new round
       appendConsensusEvent(session, {
         type: "consensus_reached",
-        round, outcome: "needs_discussion",
+        round,
+        outcome: "needs_discussion",
         voters: [...new Set(votesAfterWait.map((v) => v.agent))],
         ts: Date.now(),
       });
       if (conductorCtx) {
-        conductorCtx.ui.notify(`🔄 Round ${round} voided — NEEDS_DISCUSSION after FINAL_CALL. New round starting.`, "info");
+        conductorCtx.ui.notify(
+          `🔄 Round ${round} voided — NEEDS_DISCUSSION after FINAL_CALL. New round starting.`,
+          "info",
+        );
       }
-      broadcastToAll(session, "conductor",
+      broadcastToAll(
+        session,
+        "conductor",
         `🔄 Round ${round} consensus voided. A dissenting vote was cast during the FINAL_CALL wait. ` +
-        `Starting round ${round + 1} for fresh discussion.`
+          `Starting round ${round + 1} for fresh discussion.`,
       );
       return;
     }
@@ -965,20 +1194,31 @@ function checkConsensus(session: TeamSession): void {
       type: "consensus_reached",
       round,
       outcome: "converged",
-      voters: [...new Set(votes.filter((v) => v.vote === "converged").map((v) => v.agent))],
+      voters: [
+        ...new Set(
+          votes.filter((v) => v.vote === "converged").map((v) => v.agent),
+        ),
+      ],
       ts: Date.now(),
     });
 
     setTeamState(session, "converged");
-    updateWhiteboardStatus(session, `Consensus reached (round ${round}) — waiting for summary...`);
+    updateWhiteboardStatus(
+      session,
+      `Consensus reached (round ${round}) — waiting for summary...`,
+    );
     if (conductorCtx) {
-      conductorCtx.ui.notify(`🎯 Team ${session.id}: Consensus reached in round ${round}!`, "info");
+      conductorCtx.ui.notify(
+        `🎯 Team ${session.id}: Consensus reached in round ${round}!`,
+        "info",
+      );
     }
 
     // Ask Alpha to summarize
     writeInbox(session, session.agents[0].name, {
       from: "conductor",
-      text: `Consensus reached in round ${round}! You are the initiator. ` +
+      text:
+        `Consensus reached in round ${round}! You are the initiator. ` +
         `Please write a comprehensive final summary to \`${session.whiteboardDir}/summary-${round}.md\` ` +
         `covering:\n1. Core question and context\n2. Key findings and conclusions\n` +
         `3. Dissenting perspectives\n4. Open questions\n5. Recommendations\n\n` +
@@ -998,9 +1238,15 @@ function checkConsensus(session: TeamSession): void {
     }
   } else if (converged >= Math.ceil(totalAgents * 0.6)) {
     if (conductorCtx) {
-      conductorCtx.ui.notify(`🎯 Team ${session.id}: Round ${round} building — ${converged}/${totalAgents} converged.`, "info");
+      conductorCtx.ui.notify(
+        `🎯 Team ${session.id}: Round ${round} building — ${converged}/${totalAgents} converged.`,
+        "info",
+      );
     }
-    updateWhiteboardStatus(session, `Round ${round}: ${converged}/${totalAgents} converged`);
+    updateWhiteboardStatus(
+      session,
+      `Round ${round}: ${converged}/${totalAgents} converged`,
+    );
     notifyDashboard(session);
   }
 }
@@ -1009,25 +1255,37 @@ function checkVerificationComplete(session: TeamSession): void {
   if (session.state !== "verifying") return;
   // P2-4: Always resolve round from consensus events (no pinning)
   const events = readConsensusEvents(session);
-  const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+  const lastConsensus = [...events]
+    .reverse()
+    .find((e) => e.type === "consensus_reached");
   if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
   const summaryRound = lastConsensus.round;
 
   // Phase 0 item #10: auto-recover if stuck in verifying > 5 min without summary file.
   const summaryFile = `summary-${summaryRound}.md`;
-  const summaryExists = fs.existsSync(path.join(session.whiteboardDir, summaryFile));
+  const summaryExists = fs.existsSync(
+    path.join(session.whiteboardDir, summaryFile),
+  );
   if (!summaryExists) {
     const elapsed = Date.now() - lastConsensus.ts;
-    if (elapsed > 300_000) { // 5 minutes
+    if (elapsed > 300_000) {
+      // 5 minutes
       setTeamState(session, "active");
-      updateWhiteboardStatus(session, `Active (verification timed out after ${Math.round(elapsed / 1000)}s — no summary file)`);
+      updateWhiteboardStatus(
+        session,
+        `Active (verification timed out after ${Math.round(elapsed / 1000)}s — no summary file)`,
+      );
       writeInbox(session, session.agents[0].name, {
         from: "conductor",
         text: `⏰ Verification timed out after ${Math.round(elapsed / 60000)} min. The summary file \`summary-${summaryRound}.md\` was never written. Resuming discussion.`,
-        timestamp: new Date().toISOString(), read: false,
+        timestamp: new Date().toISOString(),
+        read: false,
       });
       if (conductorCtx) {
-        conductorCtx.ui.notify(`⏰ Verification timed out — summary-${summaryRound}.md not found. Resuming.`, "warn");
+        conductorCtx.ui.notify(
+          `⏰ Verification timed out — summary-${summaryRound}.md not found. Resuming.`,
+          "warn",
+        );
       }
     }
     return;
@@ -1037,7 +1295,8 @@ function checkVerificationComplete(session: TeamSession): void {
   if (!summaryContent) return;
 
   // Parse structured heading format (M1): ### Verification: {AgentName} APPROVED|REVISION_NEEDED
-  const headingRegex = /###\s*Verification:\s*(\w+)\s*[-\u2014]\s*(APPROVED|REVISION_NEEDED)/gi;
+  const headingRegex =
+    /###\s*Verification:\s*(\w+)\s*[-\u2014]\s*(APPROVED|REVISION_NEEDED)/gi;
   const verdicts = new Map<string, "APPROVED" | "REVISION_NEEDED">();
   let headingMatch;
   while ((headingMatch = headingRegex.exec(summaryContent)) !== null) {
@@ -1049,22 +1308,32 @@ function checkVerificationComplete(session: TeamSession): void {
   // P0-4: Dedup sweep — if duplicate headings found, rewrite file with unique entries
   const headingCount = (summaryContent.match(headingRegex) || []).length;
   if (headingCount > verdicts.size) {
-    const summaryPath = path.join(session.whiteboardDir, `summary-${summaryRound}.md`);
-    let clean = summaryContent.replace(
-      /###\s*Verification:\s*\w+\s*[-\u2014]\s*(?:APPROVED|REVISION_NEEDED)[\s\S]*?(?=\n###\s|\n*$)/gi,
-      ""
-    ).trimEnd();
+    const summaryPath = path.join(
+      session.whiteboardDir,
+      `summary-${summaryRound}.md`,
+    );
+    let clean = summaryContent
+      .replace(
+        /###\s*Verification:\s*\w+\s*[-\u2014]\s*(?:APPROVED|REVISION_NEEDED)[\s\S]*?(?=\n###\s|\n*$)/gi,
+        "",
+      )
+      .trimEnd();
     for (const [agent, verdict] of verdicts) {
       clean += `\n\n### Verification: ${agent} — ${verdict}\n`;
     }
     writeFileAtomic(summaryPath, clean + "\n");
-    logError(process.cwd(), session.id, { code: "VERIFICATION_DEDUP", message: `Deduped ${headingCount} headings to ${verdicts.size} unique verdicts in summary-${summaryRound}.md`, recovery: RecoveryHint.Correct, context: "checkVerificationComplete" });
+    logError(process.cwd(), session.id, {
+      code: "VERIFICATION_DEDUP",
+      message: `Deduped ${headingCount} headings to ${verdicts.size} unique verdicts in summary-${summaryRound}.md`,
+      recovery: RecoveryHint.Correct,
+      context: "checkVerificationComplete",
+    });
   }
 
   // REVISION_NEEDED from non-Alpha agents (B5): revert to active, notify Alpha
   const alphaName = session.agents[0].name;
   const revisionsNeeded = [...verdicts.entries()].filter(
-    ([agent, verdict]) => verdict === "REVISION_NEEDED" && agent !== alphaName
+    ([agent, verdict]) => verdict === "REVISION_NEEDED" && agent !== alphaName,
   );
 
   if (revisionsNeeded.length > 0) {
@@ -1078,43 +1347,62 @@ function checkVerificationComplete(session: TeamSession): void {
       const dissentSection = revisionsNeeded
         .map(([agent]) => `- **${agent}**: requested revision`)
         .join("\n");
-      const summaryPath = path.join(session.whiteboardDir, `summary-${summaryRound}.md`);
+      const summaryPath = path.join(
+        session.whiteboardDir,
+        `summary-${summaryRound}.md`,
+      );
       fs.appendFileSync(
         summaryPath,
-        `\n\n### Unresolved Dissents\n${dissentSection}\n`
+        `\n\n### Unresolved Dissents\n${dissentSection}\n`,
       );
       setTeamState(session, "waiting_for_user");
-      updateWhiteboardStatus(session, `Round ${summaryRound} revised ${revisionCount} times — waiting for human`);
-      broadcastToAll(session, "conductor",
-        `Round ${summaryRound} revised ${revisionCount} times. Waiting for human conductor to resolve the deadlock.`
+      updateWhiteboardStatus(
+        session,
+        `Round ${summaryRound} revised ${revisionCount} times — waiting for human`,
+      );
+      broadcastToAll(
+        session,
+        "conductor",
+        `Round ${summaryRound} revised ${revisionCount} times. Waiting for human conductor to resolve the deadlock.`,
       );
       if (conductorCtx) {
-        conductorCtx.ui.notify(`⏰ Round ${summaryRound} revised ${revisionCount} times — human escalation`, "warn");
+        conductorCtx.ui.notify(
+          `⏰ Round ${summaryRound} revised ${revisionCount} times — human escalation`,
+          "warn",
+        );
       }
       return;
     }
 
     const reasons = revisionsNeeded.map(([agent]) => agent).join(", ");
     setTeamState(session, "active");
-    updateWhiteboardStatus(session, `Revisions requested (round ${summaryRound}) - ${reasons}`);
+    updateWhiteboardStatus(
+      session,
+      `Revisions requested (round ${summaryRound}) - ${reasons}`,
+    );
     writeInbox(session, alphaName, {
       from: "conductor",
       text: `${reasons} requested revisions to the summary (round ${summaryRound}). Update summary-${summaryRound}.md with the requested changes.`,
       timestamp: new Date().toISOString(),
       read: false,
     });
-    broadcastToAll(session, "conductor",
-      `${revisionsNeeded.length} agent(s) requested revisions to round ${summaryRound} summary. Alpha is revising.`
+    broadcastToAll(
+      session,
+      "conductor",
+      `${revisionsNeeded.length} agent(s) requested revisions to round ${summaryRound} summary. Alpha is revising.`,
     );
     if (conductorCtx) {
-      conductorCtx.ui.notify(`Revisions requested by ${reasons} for round ${summaryRound}. Alpha notified.`, "info");
+      conductorCtx.ui.notify(
+        `Revisions requested by ${reasons} for round ${summaryRound}. Alpha notified.`,
+        "info",
+      );
     }
     return;
   }
 
   // Count unique APPROVED from non-Alpha agents
   const approvals = [...verdicts.entries()].filter(
-    ([agent, verdict]) => verdict === "APPROVED" && agent !== alphaName
+    ([agent, verdict]) => verdict === "APPROVED" && agent !== alphaName,
   ).length;
 
   const neededApprovals = session.agents.length - 1; // everyone except Alpha
@@ -1122,9 +1410,16 @@ function checkVerificationComplete(session: TeamSession): void {
     setTeamState(session, "complete");
     updateWhiteboardStatus(session, `Complete (round ${summaryRound})`);
     if (conductorCtx) {
-      conductorCtx.ui.notify(`Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${summaryRound}.md`, "info");
+      conductorCtx.ui.notify(
+        `Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${summaryRound}.md`,
+        "info",
+      );
     }
-    broadcastToAll(session, "conductor", `All agents have verified the summary (round ${summaryRound}). Discussion complete!`);
+    broadcastToAll(
+      session,
+      "conductor",
+      `All agents have verified the summary (round ${summaryRound}). Discussion complete!`,
+    );
   }
 }
 
@@ -1135,8 +1430,13 @@ export async function injectHumanMessage(
   message: string,
 ): Promise<void> {
   // Clear waiting-for-user or consensus states — the user is responding
-  if (session.state === "waiting_for_user" || session.state === "summarizing" ||
-      session.state === "verifying" || session.state === "complete" || session.state === "converged") {
+  if (
+    session.state === "waiting_for_user" ||
+    session.state === "summarizing" ||
+    session.state === "verifying" ||
+    session.state === "complete" ||
+    session.state === "converged"
+  ) {
     setTeamState(session, "active");
     updateWhiteboardStatus(session, "Active (user responded)");
   }
@@ -1166,10 +1466,7 @@ ${message}
   // Update whiteboard index — serialized to avoid race with agent writes
   const wb = readFile(session, "whiteboard.md");
   const updated = wb + `\n- **[[topics/${fileName}]]** — Human Guidance`;
-  writeFileSerialized(
-    P.whiteboardPath(process.cwd(), session.id),
-    updated,
-  );
+  writeFileSerialized(P.whiteboardPath(process.cwd(), session.id), updated);
 
   // Don't broadcast — the file watcher will handle notification.
   // But write directly to inboxes so agents see it immediately
@@ -1181,7 +1478,8 @@ ${message}
   );
 
   // Suppress the watcher from also broadcasting this change
-  session.watcherSuppressUntil = process.hrtime.bigint() + BigInt(10_000_000_000); // 10s
+  session.watcherSuppressUntil =
+    process.hrtime.bigint() + BigInt(10_000_000_000); // 10s
 }
 
 // ── Stop team ──────────────────────────────────────────────
@@ -1202,13 +1500,17 @@ export async function stopTeam(session: TeamSession): Promise<void> {
     if (paneId) {
       try {
         spawnSync("tmux", ["kill-pane", "-t", paneId]);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     // Remove PID file so stale-session detection works
     try {
       const pidPath = P.pidPath(process.cwd(), session.id, agent.name);
       if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
 
   // Clean up watcher
@@ -1219,7 +1521,11 @@ export async function stopTeam(session: TeamSession): Promise<void> {
   const server = (session as any).writeServer;
   if (server) {
     server.close();
-    try { fs.unlinkSync(socketPath(session)); } catch { /* ignore */ }
+    try {
+      fs.unlinkSync(socketPath(session));
+    } catch {
+      /* ignore */
+    }
   }
 
   // Stop dashboard
@@ -1257,7 +1563,11 @@ export async function resumeSession(
   for (const agent of session.agents) {
     const oldPaneId = getPaneId(ctx.cwd, sessionId, agent.name);
     if (oldPaneId) {
-      try { spawnSync("tmux", ["kill-pane", "-t", oldPaneId]); } catch { /* ignore */ }
+      try {
+        spawnSync("tmux", ["kill-pane", "-t", oldPaneId]);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -1272,7 +1582,10 @@ export async function resumeSession(
 
   // Restore state: preserve executing/summarizing, reset stopped/complete to active
   const originalState = config.state || "active";
-  const restoreState = (originalState === "stopped" || originalState === "complete") ? "active" : originalState;
+  const restoreState =
+    originalState === "stopped" || originalState === "complete"
+      ? "active"
+      : originalState;
   setTeamState(session, restoreState);
   updateWhiteboardStatus(session, "Resumed");
 
@@ -1283,18 +1596,30 @@ export async function resumeSession(
       if (fs.existsSync(ip)) {
         const msgs = JSON.parse(fs.readFileSync(ip, "utf-8"));
         let changed = false;
-        for (const m of msgs) { if (!m.read) { m.read = true; changed = true; } }
+        for (const m of msgs) {
+          if (!m.read) {
+            m.read = true;
+            changed = true;
+          }
+        }
         if (changed) writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
 
   sessions.set(sessionId, session);
   startWatcher(session, ctx);
   startWriteServer(session); // restart socket server for resumed session
 
-  ctx.ui.setStatus("teammode",
-    ctx.ui.theme.fg("accent", `👥 ${session.agents.length} agents · ${session.state}`));
+  ctx.ui.setStatus(
+    "teammode",
+    ctx.ui.theme.fg(
+      "accent",
+      `👥 ${session.agents.length} agents · ${session.state}`,
+    ),
+  );
 
   // Restart the web dashboard
   const port = await startDashboard(session);
@@ -1311,18 +1636,25 @@ export async function spawnAgent(
   ctx: ExtensionContext,
 ): Promise<AgentConfig | null> {
   const existingNames = session.agents.map((a) => a.name);
-  const name = AGENT_NAMES.find((n) => !existingNames.includes(n)) ||
+  const name =
+    AGENT_NAMES.find((n) => !existingNames.includes(n)) ||
     `Agent-${session.agents.length + 1}`;
 
   const rd = ROLE_DEFAULTS[role];
-  const agent: AgentConfig = { name, role, model: rd.modelHint, thinkingLevel: rd.thinkingLevel };
+  const agent: AgentConfig = {
+    name,
+    role,
+    model: rd.modelHint,
+    thinkingLevel: rd.thinkingLevel,
+  };
   session.agents.push(agent);
 
   // Split new tmux pane
   spawnSync("tmux", [
     "split-window",
     session.agents.length % 2 === 0 ? "-v" : "-h",
-    "-c", ctx.cwd,
+    "-c",
+    ctx.cwd,
   ]);
   spawnSync("tmux", ["select-layout", "tiled"]);
 
@@ -1334,13 +1666,22 @@ export async function spawnAgent(
   spawnSync("tmux", ["set-option", "-p", "-t", paneId, "@pi_name", agent.name]);
 
   // Write system prompt and launch script
-  const promptFile = path.join(P.sessionDir(ctx.cwd, session.id), `prompt-${agent.name}.md`);
+  const promptFile = path.join(
+    P.sessionDir(ctx.cwd, session.id),
+    `prompt-${agent.name}.md`,
+  );
   const systemPrompt = buildSystemPrompt(agent, session);
   fs.writeFileSync(promptFile, systemPrompt, "utf-8");
 
   const piBin = findPiBinary();
-  const launchScript = path.join(P.sessionDir(ctx.cwd, session.id), `launch-${agent.name}.sh`);
-  const sessionFilePath = path.join(P.sessionDir(ctx.cwd, session.id), `agent-${agent.name}.jsonl`);
+  const launchScript = path.join(
+    P.sessionDir(ctx.cwd, session.id),
+    `launch-${agent.name}.sh`,
+  );
+  const sessionFilePath = path.join(
+    P.sessionDir(ctx.cwd, session.id),
+    `agent-${agent.name}.jsonl`,
+  );
   const modelFlag = agent.model ? `--model ${agent.model}` : "";
   const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
   const initialTask = `You are joining a team discussing: ${session.topic}. Reason: ${reason}. Read the whiteboard and contribute.`;
@@ -1367,7 +1708,11 @@ exec ${piBin} \\
   spawnSync("tmux", ["send-keys", "-l", "-t", paneId, `bash ${launchScript}`]);
   spawnSync("tmux", ["send-keys", "-t", paneId, "Enter"]);
 
-  fs.writeFileSync(P.pidPath(ctx.cwd, session.id, agent.name), `pane:${paneId}`, "utf-8");
+  fs.writeFileSync(
+    P.pidPath(ctx.cwd, session.id, agent.name),
+    `pane:${paneId}`,
+    "utf-8",
+  );
   await sleep(2000);
 
   // Update config
@@ -1408,7 +1753,9 @@ export function getTeamStatusText(session: TeamSession): string {
 }
 
 /** Backward-compat: used by index.ts /team status */
-export function readConsensusFile(session: TeamSession): { votes: { agent: string; type: string }[] } {
+export function readConsensusFile(session: TeamSession): {
+  votes: { agent: string; type: string }[];
+} {
   const round = getCurrentRound(session);
   const votes = getRoundVotes(session, round);
   return {
@@ -1426,7 +1773,11 @@ function socketPath(session: TeamSession): string {
 function startWriteServer(session: TeamSession): void {
   const sockPath = socketPath(session);
   // Remove stale socket file if present
-  try { fs.unlinkSync(sockPath); } catch { /* didn't exist */ }
+  try {
+    fs.unlinkSync(sockPath);
+  } catch {
+    /* didn't exist */
+  }
 
   // Track agent sockets for push notifications
   const agentSockets = new Map<string, Socket>();
@@ -1446,7 +1797,13 @@ function startWriteServer(session: TeamSession): void {
           if (msg.op === "subscribe") {
             // Phase 2: reject duplicate subscriptions (first-subscriber-wins)
             if (agentSockets.has(msg.agent)) {
-              socket.write(JSON.stringify({ ok: false, code: "AGENT_ALREADY_SUBSCRIBED", message: `Agent '${msg.agent}' already has an active subscription` }) + "\n");
+              socket.write(
+                JSON.stringify({
+                  ok: false,
+                  code: "AGENT_ALREADY_SUBSCRIBED",
+                  message: `Agent '${msg.agent}' already has an active subscription`,
+                }) + "\n",
+              );
               return;
             }
             subscribedAgent = msg.agent;
@@ -1456,9 +1813,20 @@ function startWriteServer(session: TeamSession): void {
             // Forward notification to target agent's subscribed socket
             const targetSock = agentSockets.get(msg.agent);
             if (targetSock && !targetSock.destroyed) {
-              try { targetSock.write(JSON.stringify({ op: "notify", type: msg.type || "inbox" }) + "\n"); } catch {
-              logError(process.cwd(), session.id, { code: "NOTIFY_FORWARD_FAILED", message: `Forward notification failed for ${msg.agent}`, recovery: RecoveryHint.Retry, context: "startWriteServer", agent: msg.agent });
-            }
+              try {
+                targetSock.write(
+                  JSON.stringify({ op: "notify", type: msg.type || "inbox" }) +
+                    "\n",
+                );
+              } catch {
+                logError(process.cwd(), session.id, {
+                  code: "NOTIFY_FORWARD_FAILED",
+                  message: `Forward notification failed for ${msg.agent}`,
+                  recovery: RecoveryHint.Retry,
+                  context: "startWriteServer",
+                  agent: msg.agent,
+                });
+              }
             }
             socket.write(JSON.stringify({ ok: true }) + "\n");
           } else if (msg.op === "vote" && msg.agent) {
@@ -1483,22 +1851,38 @@ function startWriteServer(session: TeamSession): void {
           }
         } catch (e: unknown) {
           const msg = String(e);
-          logError(process.cwd(), session.id, { code: "SOCKET_PARSE_ERROR", message: `Socket parse error: ${msg}`, recovery: RecoveryHint.Correct, context: "startWriteServer", agent: subscribedAgent || undefined });
-          socket.write(
-            JSON.stringify({ ok: false, error: msg }) + "\n",
-          );
+          logError(process.cwd(), session.id, {
+            code: "SOCKET_PARSE_ERROR",
+            message: `Socket parse error: ${msg}`,
+            recovery: RecoveryHint.Correct,
+            context: "startWriteServer",
+            agent: subscribedAgent || undefined,
+          });
+          socket.write(JSON.stringify({ ok: false, error: msg }) + "\n");
         }
       }
     });
     socket.on("error", () => {
       if (subscribedAgent) {
-        logError(process.cwd(), session.id, { code: "SOCKET_ERROR", message: `Socket error for ${subscribedAgent}`, recovery: RecoveryHint.Retry, context: "startWriteServer", agent: subscribedAgent });
+        logError(process.cwd(), session.id, {
+          code: "SOCKET_ERROR",
+          message: `Socket error for ${subscribedAgent}`,
+          recovery: RecoveryHint.Retry,
+          context: "startWriteServer",
+          agent: subscribedAgent,
+        });
         agentSockets.delete(subscribedAgent);
       }
     });
     socket.on("close", () => {
       if (subscribedAgent) {
-        logError(process.cwd(), session.id, { code: "SOCKET_CLOSE", message: `Socket closed for ${subscribedAgent}`, recovery: RecoveryHint.Retry, context: "startWriteServer", agent: subscribedAgent });
+        logError(process.cwd(), session.id, {
+          code: "SOCKET_CLOSE",
+          message: `Socket closed for ${subscribedAgent}`,
+          recovery: RecoveryHint.Retry,
+          context: "startWriteServer",
+          agent: subscribedAgent,
+        });
         agentSockets.delete(subscribedAgent);
       }
     });
@@ -1508,14 +1892,28 @@ function startWriteServer(session: TeamSession): void {
 }
 
 /** Push a notification to a specific agent via their persistent socket. */
-export function notifyAgent(session: TeamSession, agentName: string, type: string): void {
-  const agentSockets = (session as any).agentSockets as Map<string, Socket> | undefined;
+export function notifyAgent(
+  session: TeamSession,
+  agentName: string,
+  type: string,
+): void {
+  const agentSockets = (session as any).agentSockets as
+    | Map<string, Socket>
+    | undefined;
   const sock = agentSockets?.get(agentName);
   if (sock && !sock.destroyed) {
-    try { sock.write(JSON.stringify({ op: "notify", type }) + "\n"); } catch (err) {
+    try {
+      sock.write(JSON.stringify({ op: "notify", type }) + "\n");
+    } catch (err) {
       // Remove stale socket entry on write failure
       agentSockets?.delete(agentName);
-      logError(process.cwd(), session.id, { code: "NOTIFY_FAILED", message: `Push notification failed for ${agentName}: ${String(err)}`, recovery: RecoveryHint.Retry, context: "notifyAgent", agent: agentName });
+      logError(process.cwd(), session.id, {
+        code: "NOTIFY_FAILED",
+        message: `Push notification failed for ${agentName}: ${String(err)}`,
+        recovery: RecoveryHint.Retry,
+        context: "notifyAgent",
+        agent: agentName,
+      });
     }
   }
 }
@@ -1534,9 +1932,17 @@ function handleSummaryVerify(
     try {
       // P2-4: Always resolve round from consensus events
       const events = readConsensusEvents(session);
-      const lastConsensus = [...events].reverse().find((e) => e.type === "consensus_reached");
+      const lastConsensus = [...events]
+        .reverse()
+        .find((e) => e.type === "consensus_reached");
       if (!lastConsensus || lastConsensus.type !== "consensus_reached") {
-        socket.write(JSON.stringify({ ok: false, error: "No consensus reached yet. Wait for consensus before verifying." }) + "\n");
+        socket.write(
+          JSON.stringify({
+            ok: false,
+            error:
+              "No consensus reached yet. Wait for consensus before verifying.",
+          }) + "\n",
+        );
         return;
       }
       const round = lastConsensus.round;
@@ -1546,10 +1952,12 @@ function handleSummaryVerify(
 
       // N1: Verify the summary file exists before appending
       if (!fs.existsSync(summaryPath)) {
-        socket.write(JSON.stringify({
-          ok: false,
-          error: `Summary file ${summaryFile} does not exist. Alpha must write the summary first.`,
-        }) + "\n");
+        socket.write(
+          JSON.stringify({
+            ok: false,
+            error: `Summary file ${summaryFile} does not exist. Alpha must write the summary first.`,
+          }) + "\n",
+        );
         return;
       }
 
@@ -1571,14 +1979,8 @@ function handleSummaryVerify(
   })();
 }
 
-async function handleWriteOp(
-  session: TeamSession,
-  msg: any,
-): Promise<object> {
-  const target = path.join(
-    session.whiteboardDir,
-    msg.path || "whiteboard.md",
-  );
+async function handleWriteOp(session: TeamSession, msg: any): Promise<object> {
+  const target = path.join(session.whiteboardDir, msg.path || "whiteboard.md");
   // Path traversal protection
   if (!target.startsWith(session.whiteboardDir)) {
     return { ok: false, error: "Path outside session directory" };
@@ -1596,22 +1998,39 @@ async function handleWriteOp(
   }
   // Inject author metadata for topic files written via team_topic_write
   // P0-6: Use anchor regex instead of includes() to avoid matching inside code blocks
-  if (msg.op === "topic_write" && msg.agent && !/^\*\*Author\*\*:/m.test(content)) {
+  if (
+    msg.op === "topic_write" &&
+    msg.agent &&
+    !/^\*\*Author\*\*:/m.test(content)
+  ) {
     content = `**Author**: ${msg.agent}\n**Created**: ${new Date().toISOString()}\n\n${content}`;
   }
   // P0-7: Deterministic Links generation from replyTo parameter
-  if (msg.op === "topic_write" && typeof msg.replyTo === "string" && msg.replyTo.length > 0) {
+  if (
+    msg.op === "topic_write" &&
+    typeof msg.replyTo === "string" &&
+    msg.replyTo.length > 0
+  ) {
     // Strip any agent-written **Links**: section (end-anchored, body-safe)
     content = content.replace(/\n\*\*Links\*\*:.*$/, "");
     // Validate replyTo target exists
-    const linkTarget = msg.replyTo.startsWith("topics/") ? msg.replyTo : `topics/${msg.replyTo}`;
+    const linkTarget = msg.replyTo.startsWith("topics/")
+      ? msg.replyTo
+      : `topics/${msg.replyTo}`;
     const targetPath = path.join(session.whiteboardDir, linkTarget);
     if (!fs.existsSync(targetPath)) {
-      return { ok: false, error: `replyTo target "${linkTarget}" does not exist.` };
+      return {
+        ok: false,
+        error: `replyTo target "${linkTarget}" does not exist.`,
+      };
     }
     // Reject self-references
     if (path.basename(targetPath) === path.basename(msg.path)) {
-      return { ok: false, error: "replyTo cannot reference the same file. Root topics should omit replyTo." };
+      return {
+        ok: false,
+        error:
+          "replyTo cannot reference the same file. Root topics should omit replyTo.",
+      };
     }
     content = content.trimEnd() + `\n\n**Links**: [[${linkTarget}]]`;
   }
@@ -1626,12 +2045,12 @@ function applySectionInsert(
   content: string,
 ): string {
   const markers: Record<string, string> = {
-    "status": "## Status",
-    "topics": "## Topics",
+    status: "## Status",
+    topics: "## Topics",
     "open-questions": "## Open Questions",
-    "decisions": "## Decisions",
-    "contributions": "## Topics",
-    "vote": "## Convergence Points",
+    decisions: "## Decisions",
+    contributions: "## Topics",
+    vote: "## Convergence Points",
   };
   const marker = markers[section];
   if (!marker) return current + "\n\n" + content;
@@ -1644,11 +2063,14 @@ function applySectionInsert(
   if (startIdx === -1) return current + "\n\n" + content;
 
   const nextSectionIdx = current.indexOf("\n## ", startIdx + marker.length);
-  const insertIdx =
-    nextSectionIdx === -1 ? current.length : nextSectionIdx;
+  const insertIdx = nextSectionIdx === -1 ? current.length : nextSectionIdx;
 
   return (
-    current.slice(0, insertIdx) + "\n" + content + "\n" + current.slice(insertIdx)
+    current.slice(0, insertIdx) +
+    "\n" +
+    content +
+    "\n" +
+    current.slice(insertIdx)
   );
 }
 
@@ -1669,7 +2091,12 @@ function readFile(session: TeamSession, relativePath: string): string {
     if (!stat.isFile()) return "";
     return fs.readFileSync(absPath, "utf-8");
   } catch (err) {
-    logError(process.cwd(), session.id, { code: "READ_FILE_FAILED", message: `Cannot read file ${relativePath}: ${String(err)}`, recovery: RecoveryHint.Retry, context: "readFile" });
+    logError(process.cwd(), session.id, {
+      code: "READ_FILE_FAILED",
+      message: `Cannot read file ${relativePath}: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readFile",
+    });
     return "";
   }
 }
@@ -1678,7 +2105,12 @@ function readFileRaw(absolutePath: string): string {
   try {
     return fs.readFileSync(absolutePath, "utf-8");
   } catch (err) {
-    logError(process.cwd(), "conductor", { code: "READ_FILE_RAW_FAILED", message: `Cannot read file ${absolutePath}: ${String(err)}`, recovery: RecoveryHint.Retry, context: "readFileRaw" });
+    logError(process.cwd(), "conductor", {
+      code: "READ_FILE_RAW_FAILED",
+      message: `Cannot read file ${absolutePath}: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readFileRaw",
+    });
     return "";
   }
 }
@@ -1702,5 +2134,3 @@ function getPaneId(
     return null;
   }
 }
-
-

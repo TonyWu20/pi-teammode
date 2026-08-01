@@ -68,9 +68,23 @@ export interface Decision {
 
 export type ConsensusEvent =
   | { type: "round_start"; round: number; ts: number }
-  | { type: "vote"; round: number; agent: string; vote: "converged" | "needs_discussion"; reason?: string; ts: number }
+  | {
+      type: "vote";
+      round: number;
+      agent: string;
+      vote: "converged" | "needs_discussion";
+      reason?: string;
+      ts: number;
+    }
   | { type: "final_call"; round: number; ts: number }
-  | { type: "consensus_reached"; round: number; outcome: "converged" | "needs_discussion"; voters: string[]; summaryTs?: number; ts: number }
+  | {
+      type: "consensus_reached";
+      round: number;
+      outcome: "converged" | "needs_discussion";
+      voters: string[];
+      summaryTs?: number;
+      ts: number;
+    }
   | { type: "execution_begin"; agent: string; ts: number }
   | { type: "execution_end"; agent: string; ts: number };
 
@@ -119,7 +133,13 @@ export enum RecoveryHint {
 /** Discriminated result type — convention-based in TS, compiler-enforced in Rust (Phase 1). */
 export type SafeResult<T> =
   | { ok: true; value: T }
-  | { ok: false; code: string; message: string; recovery: RecoveryHint; suggestion?: string };
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      recovery: RecoveryHint;
+      suggestion?: string;
+    };
 
 /** Structured error for agent-facing socket responses. */
 export interface TeamError {
@@ -199,19 +219,21 @@ export const ROLE_DEFAULTS: Record<
   { modelHint: string; thinkingLevel: string; description: string }
 > = {
   thinker: {
-    modelHint: "deepseek/deepseek-v4-pro",
-    thinkingLevel: "high",
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "xhigh",
     description: "Deep analyst: researches, analyzes, and proposes solutions",
   },
   critic: {
-    modelHint: "deepseek/deepseek-v4-pro",
-    thinkingLevel: "high",
-    description: "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "xhigh",
+    description:
+      "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
   },
   executor: {
     modelHint: "deepseek/deepseek-v4-flash",
-    thinkingLevel: "medium",
-    description: "Executor: validates ideas by running code, tests, and gathering data",
+    thinkingLevel: "xhigh",
+    description:
+      "Executor: validates ideas by running code, tests, and gathering data",
   },
 };
 
