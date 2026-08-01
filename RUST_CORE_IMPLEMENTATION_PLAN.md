@@ -1,6 +1,6 @@
 # pi-teammode Rust Core: Consolidated Implementation Plan
 
-**Session**: team-ms6lo4gc (original) + team-ms70j4g4 (Phase 1 implementation) + team-ms76sc2j (Phase 2 adversarial review) | **Rounds**: 6 + 22 + 11 (all unanimous) | **Agents**: Alpha, Beta, Gamma
+**Session**: team-ms6lo4gc (original) + team-ms70j4g4 (Phase 1 implementation) + team-ms76sc2j (Phase 1.5 security) + team-ms7fouqk (Phase 2 design, 21+4 rounds + Phase 2.5 full parity) | **Agents**: Alpha, Beta, Gamma
 **Evidence**: 14 failure patterns (FP-004 extended, FP-014 new), 7 validated live, 1 session deadlock (FP-012), 5 Phase 0 regressions, Gate 1 passed (155 µs)
 **Phase 1 Status**: ✅ **IMPLEMENTED** — 1,401 lines Rust, 33 tests, shadow mode validated, 1 Phase 0 regression found and fixed
 **Phase 1.5 Status**: ✅ **IMPLEMENTED** — 6 security fixes (A1/A3/A4/A5/A8 + FP-004), 4 adversarial tests, FP-004 fully resolved
@@ -196,7 +196,7 @@ TypeScript **cannot** encode state-dependent method availability at compile time
 | Consensus | Pure functions returning `(ConsensusOutcome, Vec<SideEffect>)` | Testable without I/O. Side effects declared not executed. 13 test cases. |
 | TS fallback | Permanently retained | Dual-path safety net; if Rust crashes, TS handles operations identically |
 | Migration | Atomic `rustActive` flag (not 4-step incremental) | Single-step switch eliminates data partitioning. Beta Gap 3. |
-| File ownership | Rust writes consensus.jsonl only. Whiteboard/topics stay TS. | Structured JSONL (serde win) vs free-form markdown (no Rust benefit). Alpha Q3. |
+| File ownership | ~~Rust writes consensus.jsonl only. Whiteboard/topics stay TS.~~ **SUPERSEDED (Round 32-33, team-ms7fouqk)**: Rust is the core executor for ALL 7 ops, including markdown file writes (topic_write, whiteboard_write, summary_verify). Conductor blessed the reversal with explicit future goal: Rust handles all core operations; TS shrinks to Pi-specific glue, dashboard, and tmux management. Phase 1's rationale ("no Rust benefit for markdown") was based on Rust-as-shadow-observer; the executor premise changed the calculus. | Structured JSONL (serde win) + now full markdown parity, verified by oracle tests (identical input → compare file outputs). Alpha Q3, superseded. |
 | Protocol safety | `#[serde(deny_unknown_fields)]` on all ClientMessage variants | Rejects unknown fields at deserialization — prevents silent protocol skew |
 | Error handling | 3-layer defense: Result propagation, catch_unwind barrier, Mutex poison recovery | Every error reaches agent as structured ServerResponse. 11 error codes. No silent failures. |
 | Validation | Shadow mode: file-watching Rust observer on live TS sessions | Real production traffic → independent Rust processing → post-session diff. Definitive proof of correctness. |
@@ -409,83 +409,139 @@ async function spawnRustCore(session: TeamSession): Promise<boolean> {
 
 **Links**: Detailed research in session topics 032-alpha-phase1-research.md, 030-beta-phase1-research.md, 030-gamma-phase1-detailed-research.md
 
-### Phase 2 — Rust FSM + Transition Validation (In Progress, ~360 lines Rust + ~25 lines TS)
+### Phase 2 — Rust FSM + Transition Validation (In Progress, ~600 lines Rust + ~25 lines TS)
 
 **Gates**: Phase 1 stable through 2+ real sessions ✅ (team-ms70j4g4, 22 rounds); Phase 1.5 fixes applied ✅ (team-ms76sc2j, 6 security fixes, 4 adversarial tests); FP-004 fully resolved ✅.
 
-**Session**: team-ms7fouqk — 7 rounds of adversarial review. Conductor corrected analysis framework (Phase 1 was correctly scoped as consensus engine + shadow observer, not "broken"). 8 decisions converged (D1-D8).
+**Session**: team-ms7fouqk — 21 rounds of adversarial review + 4 rounds of design debate. Conductor corrected analysis framework (Phase 1 was correctly scoped as consensus engine + shadow observer, not "broken"). 8 decisions converged (D1-D8). Type-state decoration exposed and fixed.
 
 **Dropped from original plan**:
-- ❌ Runtime enum FSM — replaced with hybrid type-state (conductor challenge, Round 6)
+- ❌ Runtime enum FSM — replaced with real type-state (compile-time safety per Round 6, refined Rounds 17-21)
 - ❌ SQLite (rusqlite) — 21MB/395K SLoC dependency for 50 lines of config (unanimous, prior session)
 - ❌ Kill chain supervision — event sourcing guarantees persistence before response (unanimous, prior session)
 - ❌ `sealed` trait — single-crate binary has no external implementors (unanimous, prior session)
+- ❌ Cosmetic `PhantomData<S>` — replaced with real per-state impl blocks + marker traits (Rounds 17-21)
+- ❌ AnySession dispatch methods — 3 fatal bugs found (Verifying→Converged, missing method, return-type paradox); socket handler dispatches directly
+- ❌ `route()` method — moved inline to socket handler; no decoration
+- ❌ compile_fail tests — compiler already rejects wrong ops; deferred Phase 3
 
-**New architecture**: **Hybrid type-state FSM** — runtime dispatch boundary (`AnySession` enum) with typed handlers (`Session<Active>`, `Session<Verifying>`, etc.) using `PhantomData<S>`. Single error source at entry boundary; all handlers have compile-time prevention of wrong-state operations.
+**New architecture**: **Real type-state FSM** — per-state impl blocks with state-specific methods, marker traits for side-effect operations, `with_transition` helper for zero-duplication transitions. `AnySession` wrapper at runtime boundary; socket handler pattern-matches and calls typed methods directly.
 
 **Architecture**:
 ```
-consensus.jsonl (single event stream — vote, consensus_reached, state_transition)
+consensus.jsonl (vote events, consensus_reached, FINAL_CALL)
 ├── Phase 1: Vote events, ConsensusReached events (unchanged)
-├── Phase 2: StateTransition events (NEW)
-│   └── { type: "state_transition", from: "active", to: "verifying",
-│         trigger: "summary_submitted", actor: "system", ts: 12345 }
-│   └── TS writes here too (one-line fix: state.jsonl → consensus.jsonl)
-│
-├── FINAL_CALL in consensus.rs (NEW — Phase 2 addition)
-│   └── Event-driven: `check_consensus(events, agents, now)` with `now` parameter
+├── Phase 2: FINAL_CALL protocol (NEW)
+│   └── Event-driven: check_consensus(events, agents, now) with now parameter
 │   └── No background timers — pure function, testable with fixture timestamps
 │
+state.jsonl (StateTransition events — separate file, D1 revert)
+├── Phase 2: TS writes here (not consensus.jsonl)
+│   └── { type: "state_transition", from: "active", to: "verifying",
+│         trigger: "summary_submitted", actor: "system", ts: 12345 }
+│   └── from/to use semantic newtype: StateName (from: Option<StateName>)
+│   └── trigger/actor: semantic newtypes (Trigger, ActorName)
+│
 ├── FSM transition validator (NEW — fsm.rs)
-│   ├── derive_current_state(events) → SessionState  (reads last StateTransition)
+│   ├── derive_current_state(events) → SessionState (reads last StateTransition from consensus events)
+│   ├── derive_current_state_from_state_jsonl(path) → SessionState (reads state.jsonl for shadow)
 │   ├── validate_transition(current, proposed) → Result<(), TransitionError>
-│   └── Transition table: 9 states, 36 arcs (including 9 self-loops)
+│   └── Transition table: 9 states, 37 arcs (incl. 9 self-loops + waiting_for_user→executing)
 │
-├── Hybrid type-state dispatch (NEW)
-│   ├── AnySession enum: Forming(Session<Forming>), Active(Session<Active>), ...
-│   ├── Runtime match at entry boundary → typed handler dispatch
-│   └── Within handlers: compile-time prevention of wrong-state ops
+├── Real type-state handlers (NEW — fsm.rs)
+│   ├── Per-state impl blocks: TypedSession<Active>, TypedSession<Verifying>, etc.
+│   ├── State-specific methods: cast_vote() on Active, verify_approved() on Verifying
+│   ├── with_transition() helper: single event builder, per-state methods are thin wrappers
+│   ├── Marker traits for side-effects: CanWriteTopic, CanWriteWhiteboard, CanExecute
+│   │   └── impl<T: CanWriteTopic> TypedSession<T> { fn write_topic() } — ONE implementation
+│   │   └── Stopped: !CanWriteTopic — compile error if write_topic() called on Stopped
+│   ├── (Self, Error) pattern: consumed self returned on error for retry
+│   └── #[must_use] on Option<TypedSession<Next>>: compiler warns if ignored
 │
-└── Dispatch pipeline (gating deferred to Stage B after FINAL_CALL)
-    1. JSON parsing
-    2. Socket→agent identity check
-    3. Format validation (size, name length)
-    4. FSM gate — INVALID_TRANSITION error on forbidden ops
-    5. Semantic checks (round not stale, etc.)
-    6. Event mutation (push event, check_consensus)
-    7. Side effects (flush, respond)
+├── AnySession runtime wrapper
+│   ├── 9-variant enum: Forming, Active, Converged, Verifying, WaitingForUser, Summarizing, Executing, Complete, Stopped
+│   ├── Side-effect convenience methods: write_topic, write_whiteboard (delegate to marker trait)
+│   └── No dispatch methods — socket handler matches op + state directly
+│
+├── Shadow FSM cross-validation (NEW — main.rs)
+│   ├── Two-path comparison: TS state.jsonl (oracle) vs Rust-derived from consensus events
+│   ├── Memoized reader: seek to last byte offset, parse new lines only → O(n) total, not per poll
+│   ├── --state-jsonl CLI flag (clap derive, explicit path)
+│   └── On mismatch: eprintln! warning visible to conductor
+│
+└── Data-driven meta-test (NEW — tests)
+    ├── Single hashmap of all 37 arcs → asserts valid_transitions() matches exactly
+    └── Catches missing assertions at test time (found waiting_for_user missing Executing)
 ```
 
-**Scope** (~360 lines Rust + ~25 lines TS):
+**Scope** (~600 lines Rust + ~25 lines TS/plan):
 
 | Component | Lines | Description |
 |-----------|-------|-------------|
-| `SessionState` enum + transition table | ~50 | 9 variants, **36 arcs** (incl. 9 self-loops) matching TS ground truth at team-manager.ts:632-641 |
-| `StateTransition` events in `ConsensusEvent` | ~15 | `{ from, to, trigger, actor, ts }` with `String`-based from/to for binary upgrade tolerance |
-| Transition validator (derive_state + is_valid_transition) | ~40 | Pure functions over events — event-sourced, no separate mutable state |
-| FINAL_CALL in consensus.rs | ~40 | Event-driven protocol with `now` parameter, 5s dissent window, pure-function testable |
-| `AnySession` hybrid type-state wrapper | ~30 | 9-variant enum + dispatch boundary — single error source for wrong-state ops |
-| FSM gating in dispatch (Stage B, after FINAL_CALL) | ~30 | Guards vote/verify/topic_write ops, returns INVALID_TRANSITION |
-| Adversarial transition tests | ~50 | 7 scenarios + anti-placebo audit (1 placebo found and fixed) |
-| TS state.jsonl → consensus.jsonl | ~1 | One-line fix in `setTeamState()` — single source of truth |
-| TS socket collision prevention | ~13 | Subscription rejection (first-subscriber-wins) + notifyAgent stale socket cleanup |
-| TS catch block fixes | ~10 | `logError` in socket handlers + `stopTeam`/`getPaneId` — replaces invisible `console.warn` |
-| TS broadcast_message sent++ | ~1 | Cosmetic counter fix |
+| `SessionState` enum + transition table | ~50 | 9 variants, **37 arcs** (incl. 9 self-loops + waiting_for_user→executing) |
+| `StateTransition` events in `ConsensusEvent` | ~15 | `{ from, to, trigger, actor, ts }` with semantic newtypes (StateName, Trigger, ActorName) |
+| Transition validator (derive_state + validate_transition) | ~40 | Pure functions over events — event-sourced |
+| `derive_current_state_from_state_jsonl()` | ~30 | Reads state.jsonl for shadow mode; separate from consensus events |
+| FINAL_CALL in consensus.rs | ~40 | Event-driven protocol with `now` parameter, 5s dissent window |
+| `with_transition` helper | ~20 | Single StateTransition event builder — zero duplication |
+| Per-state transition wrappers (8 impls × ~4 methods) | ~50 | Thin wrappers: `go_to_executing()`, `go_to_converged()`, etc. |
+| Per-state operation methods | ~40 | `cast_vote()` on Active, `verify_approved()` on Verifying, etc. |
+| Marker traits for side-effects (3 traits, ~15 impls) | ~45 | CanWriteTopic, CanWriteWhiteboard, CanExecute — compile-time safety |
+| AnySession wrapper + side-effect convenience | ~40 | 9-variant enum + shared convenience methods |
+| Shadow FSM cross-validation + memoized reader | ~40 | Compare TS oracle vs Rust-derived, seek-based incremental read |
+| clap CLI (+ --state-jsonl flag) | ~30 | Derive-based, --help support, type-safe PathBuf |
+| Data-driven meta-test (37 arcs hashmap) | ~50 | Single test, 37 assertions, catches missing arcs |
+| Adversarial transition tests | ~40 | 7 scenarios + anti-placebo audit |
+| `(Self, Error)` / `#[must_use]` patterns | ~20 | Session preserved on error; compiler warns if transition ignored |
+| Semantic newtypes (AgentName, StateName, ActorName, Trigger) | ~30 | Deref<Target=str>, Display, prevents String confusion |
+| TS socket collision prevention | ~13 | Subscription rejection (first-subscriber-wins) + notifyAgent cleanup |
+| TS catch block fixes | ~10 | logError in socket handlers + stopTeam/getPaneId |
+| TS broadcast_message sent++ | ~1 | Counter fix |
+| TS waiting_for_user→executing transition | ~1 | Add to index.ts:1108 allowlist |
 
-**Rationale**: The FSM adds transition VALIDATION (what CAN happen next), not state REPRESENTATION (what HAS happened — already in the event log). The hybrid type-state approach limits the error source to a single runtime dispatch boundary; all typed handlers have compile-time prevention of invalid operations. Two-stage deployment: Stage A (observer + FINAL_CALL) ships first, Stage B (dispatch gating) activates after FINAL_CALL validation.
+**Rationale**: Real type-state with compile-time prevention of ALL invalid operations. Marker traits extend safety to side-effects. `with_transition` helper eliminates duplicated event construction. Shadow cross-validation tests DATA consistency. Meta-test prevents arc-count drift. Semantic newtypes prevent String confusion. ~241 new lines from 4-round adversarial design + existing implemented code.
 
-#### Key Decision: Hybrid Type-State Over Runtime Enum
+#### Key Decision: Real Type-State Over Cosmetic PhantomData
 
-- **What**: `AnySession` enum with `PhantomData<S>` typed handlers (`Session<Active>`, `Session<Verifying>`, etc.). Runtime match at entry boundary, compile-time safety within handlers.
-- **Why**: Conductor challenged runtime enum — "couldn't prevent you writing buggy code." Hybrid approach: single error source at entry boundary (unavoidable — state comes from disk at runtime), compile-time prevention everywhere else. Runtime enum requires vigilance at every match site; hybrid prevents wrong-state ops in the type system.
-- **Adversarial history**: Originally runtime enum (prior session, 11 rounds). Conductor challenged (Round 6, team-ms7fouqk). All three agents reassessed honestly. Gamma proposed hybrid, Beta analyzed full type-state trade-offs, Alpha endorsed hybrid. Conductor accepted: "limits error source to a single place."
-- **Trade-offs**: ~30 additional lines for AnySession wrapper. Still has one runtime match per connection. But wrong-state ops are now compilation errors, not runtime `TransitionError` returns.
+- **What**: Per-state impl blocks with state-specific methods. `TypedSession<Active>` has `cast_vote()` but NOT `verify_approved()`. `TypedSession<Verifying>` has `verify_approved()` but NOT `cast_vote()`. Marker traits (`CanWriteTopic`, `CanWriteWhiteboard`, `CanExecute`) gate side-effect operations with shared blanket impls — zero duplication.
+- **Why**: Initial `PhantomData<S>` with generic methods was decoration — same methods existed on ALL states, providing zero compile-time safety. Conductor rejected it. 4-round adversarial review produced real type-state: per-state methods, `with_transition` helper, `(Self, Error)` pattern, `#[must_use]` on Option returns.
+- **Adversarial history**: Original hybrid accepted Round 6, shipped as decoration. Conductor exposed Round 19 ("decoration code lines ambushing me"). All 3 owned the failure. 7 topic files across 4 rounds produced final design: ~241 lines of real type-state with zero decoration.
+- **Trade-offs**: ~100 additional lines vs cosmetic approach. Marker traits add compile-time overhead (trait resolution). Accepted: compile-time safety is the conductor's non-negotiable standard.
 
-#### Key Decision: Event-Sourced FSM State — Single Stream
+#### Key Decision: Separate Event Streams (consensus.jsonl + state.jsonl)
 
-- **What**: FSM state checkpointed as `StateTransition` events in **consensus.jsonl** (not `state.jsonl`). On restart, read last `StateTransition` — no derivation. TS writes to same file (one-line fix).
-- **Why**: Binary upgrades change state derivation functions but not the event log. String-based `from`/`to` fields survive enum renames. Single event stream enables shadow diff (compare TS vs Rust derived state from same data). Previously TS wrote to `state.jsonl` — discovered as a CRITICAL misalignment, reframed by conductor as Phase 2 integration task.
-- **Adversarial history**: Beta identified upgrade/migration gap (prior session). Dual-source concern raised and resolved (Round 1-3, team-ms7fouqk). Conductor clarified: Phase 1 separation was intentional; Phase 2 unifies the stream.
+- **What**: Consensus events (votes, consensus_reached) go to `consensus.jsonl`. StateTransition events go to `state.jsonl`. Both in same whiteboard directory. Rust reads both separately.
+- **Why**: D1 revert per conductor guidance. Phase 1 had consensus events separate. Phase 2 keeps StateTransition in its own file — orthogonal concerns, orthogonal files. Shadow mode cross-validates by comparing TS state.jsonl (oracle) against Rust-derived state from consensus events.
+- **Adversarial history**: Originally planned as single stream (consensus.jsonl). Conductor clarified: separate files were intentional Phase 1 design. Reverted in Round 8 (team-ms7fouqk). Shadow cross-validation added in Rounds 17-21.
+- **Trade-offs**: Two files to poll instead of one. Shadow cross-validation requires both. Accepted: separation of concerns outweighs minor polling overhead.
+
+#### Key Decision: Socket Handler Dispatches Directly (No route()/dispatch Methods)
+
+- **What**: Socket handler in main.rs pattern-matches `(msg.op, any_session)` and calls typed methods directly. No separate dispatch method layer.
+- **Why**: Beta found 3 fatal bugs in proposed dispatch methods (Verifying→Converged invalid, method nonexistent, return-type paradox). The socket handler already has a match on `msg.op` — adding an intermediate `route()` just moves the match to a different file. Zero added safety.
+- **Adversarial history**: Proposed as `AnySession::route()` and `dispatch_vote()`/`dispatch_execute()`. Beta demolished the design. All three converged: drop dispatch methods, let socket handler dispatch directly.
+- **Trade-offs**: Socket handler code is slightly more coupled to typed handler API (must know both op AND state). Accepted: coupling already exists in the compile-time guarantee.
+
+#### Key Decision: clap CLI Over Hand-Rolled Parser
+
+- **What**: CLI args parsed via `#[derive(Parser)]` struct with clap v4, replacing ~80 lines of manual `while i < args.len()` loop.
+- **Why**: `--help` support immediately useful for conductor. `--version` from Cargo.toml. Type-safe `PathBuf` not `String`. ~45 fewer lines of error-prone parsing.
+- **Adversarial history**: Identified as Phase 2 polish item (Round 16, team-ms7fouqk). Unanimous — all three agents endorsed. Gamma implemented.
+- **Trade-offs**: One additional dependency (clap v4 with derive feature). ~500KB added to binary. Accepted: --help is table-stakes.
+
+#### Key Decision: Semantic Newtypes Over Raw Strings
+
+- **What**: `AgentName(String)`, `StateName(String)`, `ActorName(String)`, `Trigger(String)` — all with `Deref<Target=str>` and `Display`. Used in 15+ locations.
+- **Why**: Prevents String confusion — swapping `from`/`to` in StateTransition is a compile error. `AgentName` vs `ActorName` carry domain semantics at type level.
+- **Adversarial history**: Conductor requested (Round 11, team-ms7fouqk). Beta proposed full audit. Gamma implemented zero-warning.
+- **Trade-offs**: ~30 lines of boilerplate (From, Display). Accepted: type safety justifies boilerplate.
+
+#### Key Decision: waiting_for_user→executing Transition (37th Arc)
+
+- **What**: Added at 3 locations: index.ts:1108, team-manager.ts VALID_TRANSITIONS, fsm.rs valid_transitions().
+- **Why**: Conductor discovered missing during live testing. Agent in `waiting_for_user` must be designatable via `/team execute`.
+- **Adversarial history**: Discovered Round 13, fixed Round 14. Meta-test designed Rounds 17-21 to catch future missing arcs.
+- **Trade-offs**: None. Bug fix — transition was always intended.
 
 #### Key Decision: FSM as Gatekeeper, Not Oracle
 
@@ -511,11 +567,51 @@ consensus.jsonl (single event stream — vote, consensus_reached, state_transiti
 - **Why**: Sub-agent socket collision silently replaces main agent's socket, causing inject/broadcast messages to be lost. Confirmed by conductor's log: "replacing existing notify socket for Gamma — possible sub-agent collision." Stop/resume workaround confirmed.
 - **Adversarial history**: Root cause traced across Rounds 3-4. Elevates B1 + D7 from cosmetic to HIGH priority.
 
-#### Key Decision: 36 Arcs, Not 31
+#### Key Decision: 37 Arcs (36+1 for waiting_for_user→executing)
 
-- **What**: Transition table has **36 valid arcs** (including 9 self-loops), matching TS ground truth at team-manager.ts:632-641.
-- **Why**: The plan stated "31 valid transitions" — this was incorrect. 36 - 9 self-loops = 27 non-self arcs. Gamma verified by inspection. Self-loops are valid FSM entries (idempotent state re-assertion).
-- **Adversarial history**: Alpha counted 36, Gamma verified, Beta confirmed. Plan docs updated (Round 1-2, D5).
+- **What**: Transition table has **37 valid arcs** (including 9 self-loops), matching TS ground truth at team-manager.ts:632-641 + the `waiting_for_user→executing` arc added at 3 locations (index.ts:1108, team-manager.ts, fsm.rs).
+- **Why**: Plan stated "31" then "36" — both wrong. 36 arcs verified, then conductor discovered `waiting_for_user→executing` was missing (Rounds 13-14). 36+1=37. Data-driven meta-test with hashmap catches any future drift.
+- **Adversarial history**: Alpha counted 36, Gamma verified, Beta confirmed (Round 1-2, D5). Conductor discovered missing `executing` transition (Round 13). Three-location fix applied and verified. Meta-test designed to prevent recurrence (Rounds 17-21).
+
+#### Key Decision: Shadow Cross-Validation (Not Echo)
+
+- **What**: Shadow mode reads TS `state.jsonl` as oracle AND derives Rust state from `consensus.jsonl` events. Compares the two — mismatch = warning. Uses memoized seek-based incremental reader. `--state-jsonl` CLI flag.
+- **Why**: Original design echoed TS state — finds nothing if TS has bugs. Cross-validation is the whole point of shadow mode: detect divergence between TS state claims and Rust-derived reality.
+- **Adversarial history**: Gamma identified the gap (Round 2, topic 060). Beta refined with memoized reader + CLI flag (Round 3, topic 035). All three converged (Rounds 17-21).
+- **Trade-offs**: Two-file polling with seek memoization ≈ O(n) total, not per poll. Slight complexity increase for genuine validation.
+
+### Phase 2.5 — Full Op Parity (Rust Executes All 7 Ops) — IN PROGRESS (Round 32-33, team-ms7fouqk)
+
+**Trigger**: Conductor's question — "Does Rust have full support for all TS operations? UNKNOWN_OP → TS fallback is not accepted." The Rust dispatch implemented only 4 of 7 ops; the conductor's standard is full operational parity.
+
+**Conductor's future goal (blessed, topic 184)**: "All core operations go through Rust. TS handles only Pi-specific interactions, dashboard, and lightweight works (tmux, etc.)." This makes Rust-as-executor the architectural direction — full parity is the foundation.
+
+**Decision reversal (explicit, all 3 agents)**: Phase 1's "Rust writes consensus.jsonl only. Whiteboard/topics stay TS" is SUPERSEDED. Rust becomes the executor for ALL 7 ops including markdown file writes. Premise changed: shadow observer → executor.
+
+**4 gaps found (all verified in code)**:
+
+| Gap | Status | Severity | Fix | Est. |
+|-----|--------|----------|-----|------|
+| `notify` | No-op (main.rs:307-314 returns ok(), forwards nothing) | **HIGH** — silent notification loss, agents never wake, zero error signal | mpsc registry `Mutex<HashMap<AgentName, Sender<String>>>` + forward thread | ~45 |
+| `topic_write` | UNKNOWN_OP | MED | Path guard + author injection + replyTo Links (P0-7) + atomic write | ~40 |
+| `whiteboard_write` | UNKNOWN_OP | MED | Path guard + applySectionInsert port + atomic write | ~35 |
+| `summary_verify` | UNKNOWN_OP | MED | Round resolution + verification block append + **typed FSM wiring** (`verify_approved()`/`verify_revision_needed()` from Phase 2 — first real consumer of type-state layer) | ~45 |
+
+**Also**: `replyTo` vs `reply_to` wire bug — TS sends camelCase, Rust `deny_unknown_fields` rejects → 1-line serde rename fix. Proves the socket was never battlefield-tested.
+
+**Key insight**: notify no-op is WORSE than UNKNOWN_OP — explicit error falls back visibly; silent success drops notifications with zero signal.
+
+**Battlefield parity test = oracle** (anti-placebo):
+1. Every op returns ok=true OR known error — **never UNKNOWN_OP**
+2. File outputs (whiteboard.md, topics/, summary-*.md) match TS's recorded outputs for identical inputs
+3. notify: assert target socket ACTUALLY receives the forwarded message (functional, not just ok=true)
+4. Round-trip markdown test: write via Rust, read back, assert author header + Links + content intact
+
+**Locked scope**: ~240 lines + ~80 tests. Sequence: (1) serde replyTo fix, (2) notify registry + forward, (3) topic_write, (4) whiteboard_write, (5) summary_verify + typed FSM, (6) parity tests, (7) cargo test.
+
+**Open questions (resolved)**:
+- notify when target has no socket → match TS: ok regardless + log warning (no behavior change)
+- summary_verify FSM transition → fold in NOW, no deferral (block-append without transition leaves state stuck at "verifying")
 
 ### Phase 3 — Full Rust Dispatch (2-3 days, Gated)
 
@@ -528,6 +624,10 @@ Replace remaining TS socket handlers with Rust dispatch. All operations go throu
 ---
 
 ## 6. TypeScript Scope (Permanent — No Rust Benefit)
+
+**Conductor's future goal (Round 33, team-ms7fouqk)**: Rust handles ALL core operations. TS shrinks to Pi-specific interactions, dashboard, and lightweight orchestration (tmux, etc.). Dashboard may eventually also move to Rust.
+
+**Implication**: The table below is the CURRENT TS scope. Over time, core operations migrate to Rust; only these Pi-tightly-coupled components remain permanently TS.
 
 | Component | Lines | Why TS Permanently |
 |-----------|-------|--------------------|
@@ -638,7 +738,8 @@ This is the fundamental justification for Phase 1. TypeScript makes good error h
 | **1** | 22 rounds (actual) | Gate 1 passed (155-258 µs) | `pi-teammode-core` binary. Consensus + socket server. TS fallback. |
 | **1.5** | 11 rounds (actual) | Phase 1 stable | 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 resolved. |
 | **2** | 3-5 days (est.) | Phase 1.5 complete | SessionState enum + StateTransition events + FSM gating + health check + shadow diff + 7 transition tests. |
-| **3** | 2-3 days (est.) | Phase 2 stable, health check field-tested | Full Rust dispatch. |
+| **2.5** | in progress (Rounds 32-33) | Phase 2 live validated + replay tests | **Full op parity**: Rust executes all 7 ops (notify no-op fix, topic_write, whiteboard_write, summary_verify + typed FSM). ~240 lines + parity oracle tests. |
+| **3** | 2-3 days (est.) | Phase 2.5 stable, health check field-tested | Full Rust dispatch + TS rewiring to Rust socket. |
 
 **Phase 1 Gate 1**: ✅ PASSED — latency 15-25× below 5ms threshold.
 **Phase 1.5 Status**: ✅ COMPLETE — team-ms76sc2j, 6 fixes, 4 tests, FP-004 resolved.
@@ -798,10 +899,11 @@ pi-teammode/
 - **Phase 0 applied.** 11 items, ~235 lines TS. Error handling contract #1.
 - **Phase 1 complete.** ✅ Gate 1 passed (155-258 µs). ~1,401 lines Rust + ~95 lines TS. Consensus + socket. 33 tests. Shadow mode validated.
 - **Phase 1.5 complete.** ✅ 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 fully resolved after 9-round adversarial review.
-- **Phase 2 in progress.** ✅ Gate cleared. Hybrid type-state FSM (AnySession + PhantomData handlers, not runtime enum). 36 arcs (not 31). FINAL_CALL in consensus engine. StateTransition → consensus.jsonl (single stream). Two-stage gate (observer now, enforcer after FINAL_CALL). Socket collision prevention. Anti-placebo audit passed (1 placebo found + fixed). ~360 lines Rust + ~25 lines TS. Team-ms7fouqk, 7 rounds, 8 decisions converged (D1-D8).
-- **Phase 3 deferred.** Gated on Phase 2 stable + health check field-tested. Full Rust dispatch.
+- **Phase 2 in progress.** ✅ Gate cleared. Real type-state FSM (per-state impl blocks + marker traits, not cosmetic PhantomData). 37 arcs (36+1 waiting_for_user→executing). FINAL_CALL in consensus engine. Separate event streams (consensus.jsonl + state.jsonl) per D1 revert. Two-stage gate (observer now, enforcer after FINAL_CALL). Shadow cross-validation with memoized reader + --state-jsonl. Socket collision prevention. Anti-placebo audit passed. ~600 lines Rust + ~25 lines TS. Team-ms7fouqk, 21+4 rounds, 8 decisions + real type-state converged.
+- **Phase 2.5 in progress.** ✅ Conductor blessed Rust-core vision: all core ops through Rust; TS shrinks to Pi glue/dashboard/tmux. Full op parity (~240 lines): notify no-op fix, topic_write, whiteboard_write, summary_verify + typed FSM. Parity oracle tests. Phase 1 file-ownership decision superseded. 4 gaps + replyTo wire bug found by conductor's "is the socket battlefield-tested?" question.
+- **Phase 3 deferred.** Gated on Phase 2.5 stable + health check field-tested. Full Rust dispatch + TS rewiring.
 - **Distribution**: Hybrid model — prebuilt binaries (4 platforms) + Nix flake with fenix + PATH fallback. Rust binary optional, TS fallback always works.
 - **14 FPs documented.** 4 preventions + 4 mitigations + 4 unchanged + 2 new (FP-004 extended, FP-014).
 - **25 attack vectors** identified and resolved across 11 rounds of adversarial review (team-ms76sc2j). 4 original Phase 2 components killed, 7 replaced.
 
-*69+ topics across 4 sessions. 14 failure patterns. 11 + 7 rounds of adversarial review. Sub-agent socket collision root cause confirmed from production logs. Hybrid type-state adopted after conductor challenge. Adversarial review worked three times.*
+*100+ topics across 4 sessions. 14 failure patterns. 11 + 21+4 rounds of adversarial review. Sub-agent socket collision root cause confirmed from production logs. Real type-state adopted after decoration exposed and 4-round fix design. Adversarial review worked four times.*
