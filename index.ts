@@ -70,41 +70,124 @@ function setupAgent(
   // ── Socket helper for coordinator communication ─────
   const sockPath = path.join(whiteboardDir, "write.sock");
 
+  // Option C (Round 44): ONE persistent authenticated connection carries
+  // BOTH ops and push notifications. Serialized per-agent (one op at a time)
+  // — no correlation ids needed on the wire; the data handler routes by shape:
+  //   {op:"notify"} → inbox push
+  //   otherwise      → response to the pending op
+  let opsConnection: ReturnType<typeof createConnection> | null = null;
+  let opsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let opsBuf = "";
+  // FIFO queue: serializes ops per-agent without dropping concurrent calls.
+  type PendingOp = {
+    resolve: (v: any) => void;
+    reject: (e: any) => void;
+    timeout: ReturnType<typeof setTimeout>;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  };
+  let pendingOps: PendingOp[] = [];
+
+  function clearPendingOps(err: Error): void {
+    const queue = pendingOps;
+    pendingOps = [];
+    for (const p of queue) {
+      clearTimeout(p.timeout);
+      if (p.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+      p.reject(err);
+    }
+  }
+
+  function ensureOpsConnection(): void {
+    if (opsConnection && !opsConnection.destroyed) return;
+    const sock = createConnection(sockPath);
+    opsConnection = sock;
+    opsBuf = "";
+    sock.on("connect", () => {
+      // Subscribe once — identity is bound to this persistent connection.
+      // A1 fix: only this authenticated connection can act as the agent.
+      sock.write(JSON.stringify({ op: "subscribe", agent: agentName }) + "\n");
+    });
+    sock.on("data", (data: Buffer) => {
+      opsBuf += data.toString();
+      let nl: number;
+      while ((nl = opsBuf.indexOf("\n")) !== -1) {
+        const line = opsBuf.slice(0, nl);
+        opsBuf = opsBuf.slice(nl + 1);
+        if (!line.trim()) continue;
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch (err) {
+          logError(process.cwd(), sessionId, {
+            code: "SOCKET_PARSE_FAILED",
+            message: `Unparseable socket data: ${String(data).slice(0, 100)}`,
+            recovery: RecoveryHint.Correct,
+            context: "ensureOpsConnection",
+            agent: agentName,
+          });
+          continue;
+        }
+        if (msg.op === "notify") {
+          deliverInbox("⚡socket");
+        } else {
+          const p = pendingOps.shift();
+          if (p) {
+            clearTimeout(p.timeout);
+            if (p.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+            p.resolve(msg);
+          }
+        }
+      }
+    });
+    const reconnect = () => {
+      opsConnection = null;
+      // In-flight + queued ops fail visibly (retryable) on disconnect
+      clearPendingOps(new Error("coordinator socket closed"));
+      if (!opsReconnectTimer) {
+        opsReconnectTimer = setTimeout(() => {
+          opsReconnectTimer = null;
+          ensureOpsConnection();
+        }, 5000);
+      }
+    };
+    sock.on("error", reconnect);
+    sock.on("close", reconnect);
+  }
+
   function socketRequest(
     msg: object,
     signal?: AbortSignal,
   ): Promise<any> {
+    ensureOpsConnection();
     return new Promise((resolve, reject) => {
-      const sock = createConnection(sockPath);
+      let onAbort: (() => void) | undefined;
       const timeout = setTimeout(() => {
-        sock.destroy();
-        reject(new Error("coordinator timeout"));
-      }, 5000);
-      if (signal)
-        signal.addEventListener("abort", () => {
-          clearTimeout(timeout);
-          sock.destroy();
-          reject(new Error("aborted"));
-        });
-      sock.write(JSON.stringify(msg) + "\n");
-      let buf = "";
-      sock.on("data", (data: Buffer) => {
-        buf += data.toString();
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          clearTimeout(timeout);
-          sock.destroy();
-          try {
-            resolve(JSON.parse(buf.slice(0, nl)));
-          } catch (e) {
-            reject(e);
-          }
+        const idx = pendingOps.findIndex((p) => p.timeout === timeout);
+        if (idx !== -1) {
+          pendingOps.splice(idx, 1);
+          if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+          reject(new Error("coordinator timeout"));
         }
-      });
-      sock.on("error", (e: Error) => {
-        clearTimeout(timeout);
-        reject(e);
-      });
+      }, 5000);
+      if (signal) {
+        onAbort = () => {
+          const idx = pendingOps.findIndex((p) => p.timeout === timeout);
+          if (idx !== -1) {
+            pendingOps.splice(idx, 1);
+            clearTimeout(timeout);
+            reject(new Error("aborted"));
+          }
+        };
+        signal.addEventListener("abort", onAbort);
+      }
+      pendingOps.push({ resolve, reject, timeout, signal, onAbort });
+      const sock = opsConnection;
+      if (!sock || sock.destroyed) {
+        clearPendingOps(new Error("coordinator socket not connected"));
+        return;
+      }
+      sock.write(JSON.stringify(msg) + "\n");
     });
   }
 
@@ -113,8 +196,8 @@ function setupAgent(
   }
 
   // ── Inbox delivery (shared by poll timer and socket notify) ─
-  let notifyConnection: ReturnType<typeof createConnection> | null = null;
-  let notifyReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // Round 44: the ops connection (ensureOpsConnection) carries both ops and
+  // notify pushes. The poll interval below is the delivery safety net.
 
   function deliverInbox(source: string = "unknown"): void {
     // Phase 0 item #6: stale sessionCtx guard — re-acquire if needed
@@ -172,52 +255,6 @@ function setupAgent(
         agent: agentName,
       });
     }
-  }
-
-  function connectNotifySocket(): void {
-    if (notifyConnection && !notifyConnection.destroyed) return;
-    const sock = createConnection(sockPath);
-    notifyConnection = sock;
-    let buf = "";
-    sock.on("connect", () => {
-      sock.write(JSON.stringify({ op: "subscribe", agent: agentName }) + "\n");
-    });
-    sock.on("data", (data: Buffer) => {
-      buf += data.toString();
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (!line.trim()) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg.op === "notify") {
-            deliverInbox("⚡socket");
-          }
-        } catch (err) {
-          // Unparseable socket line — log but don't crash the notification loop
-          logError(process.cwd(), sessionId, {
-            code: "SOCKET_PARSE_FAILED",
-            message: `Unparseable socket data: ${String(data).slice(0, 100)}`,
-            recovery: RecoveryHint.Correct,
-            context: "connectNotifySocket",
-            agent: agentName,
-          });
-        }
-      }
-    });
-    sock.on("error", () => {
-      notifyConnection = null;
-      if (!notifyReconnectTimer) {
-        notifyReconnectTimer = setTimeout(() => { notifyReconnectTimer = null; connectNotifySocket(); }, 5000);
-      }
-    });
-    sock.on("close", () => {
-      notifyConnection = null;
-      if (!notifyReconnectTimer) {
-        notifyReconnectTimer = setTimeout(() => { notifyReconnectTimer = null; connectNotifySocket(); }, 5000);
-      }
-    });
   }
 
   // ── Agent tools ──────────────────────────────────────
@@ -454,7 +491,7 @@ function setupAgent(
       const cfg = readConfig();
       if (cfg && (cfg.state === "active" || cfg.state === "verifying")) {
         return {
-          content: [{ type: "text", text: `team_silent is not available during "${cfg.state}" state. Use team_vote to cast your vote${cfg.state === "verifying" ? ", or team_summary_write to verify the summary" : ""}.` }],
+          content: [{ type: "text", text: `team_silent is not available during "${cfg.state}" state. Use team_vote to cast your vote${cfg.state === "verifying" ? ", or team_summary_verify to verify the summary" : ""}.` }],
           details: {},
           isError: true,
         };
@@ -467,14 +504,14 @@ function setupAgent(
   });
 
   pi.registerTool({
-    name: "team_summary_write",
-    label: "Summary Write",
+    name: "team_summary_verify",
+    label: "Summary Verify",
     description:
-      "Verify a consensus summary during the verification phase. " +
+      "Append your verification verdict to a consensus summary during the verification phase. " +
       "Use action 'approved' if the summary is accurate and complete, " +
       "or 'revision_needed' if changes are required. Include an optional " +
       "comment explaining your reasoning.",
-    promptSnippet: "team_summary_write(action: 'approved'|'revision_needed', comment?: string) — Verify a consensus summary.",
+    promptSnippet: "team_summary_verify(action: 'approved'|'revision_needed', comment?: string) — Record your verdict on the consensus summary.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("approved"),
@@ -510,6 +547,47 @@ function setupAgent(
               text: `Verification failed: ${e.message}. Retry.`,
             },
           ],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "team_summary_write",
+    label: "Summary Write",
+    description:
+      "Write or update the consensus summary file (summary-{round}.md) in the session directory. " +
+      "Use this to write the summary after consensus, or to revise it after revision_needed verdicts.",
+    promptSnippet: "team_summary_write(path: string, content: string) — Write the consensus summary file under the session directory.",
+    parameters: Type.Object({
+      path: Type.String({
+        description: "Relative path under the session directory (e.g. 'summary-1.md' or 'topics/007-analysis.md')",
+      }),
+      content: Type.String({ description: "Full markdown content of the summary" }),
+    }),
+    async execute(_id: string, params: any) {
+      // Path restriction: must resolve under the session directory (Gap 2 fix).
+      const sessionDir = whiteboardDir;
+      const resolved = path.resolve(sessionDir, params.path || "");
+      if (!resolved.startsWith(sessionDir + path.sep) && resolved !== sessionDir) {
+        return {
+          content: [{ type: "text", text: `Write failed: path must be under the session directory.` }],
+          details: {},
+          isError: true,
+        };
+      }
+      try {
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        writeFileAtomic(resolved, params.content);
+        return {
+          content: [{ type: "text", text: `Summary written to ${params.path}` }],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [{ type: "text", text: `Write failed: ${e.message}` }],
           details: {},
           isError: true,
         };
@@ -676,17 +754,11 @@ function setupAgent(
     if (event.toolName === "write" || event.toolName === "edit") {
       // Session path: block — use team tools instead
       if (isSessionPath(targetPath)) {
-        // Allow raw write/edit on summary files only for Alpha when NOT in verifying state (I2)
-        // During verifying, agents must use team_summary_write tool.
-        // Covers: initial write (converged/summarizing), revisions after REVISION_NEEDED (active).
-        const basename = path.basename(targetPath);
-        if (/^summary(-\d+)?\.md$/.test(basename)) {
-          const config = readConfig();
-          if (config && config.agents?.[0]?.name === agentName && config.state !== "verifying") return;
-        }
+        // Round 96 fix: removed the I2 carve-out (raw write on summary for Alpha).
+        // Agents now have team_summary_write for summaries.
         return {
           block: true,
-          reason: `Use team_whiteboard_write (whiteboard.md) or team_topic_write (topics/) instead of ${event.toolName}. These ensure serialized, race-free writes.`,
+          reason: `Use team_whiteboard_write (whiteboard.md), team_topic_write (topics/), team_summary_write (summary-N.md), or team_summary_verify (verdicts) instead of ${event.toolName}. These ensure serialized, race-free writes.`,
         };
       }
       // Project path: only implementer can write
@@ -695,12 +767,12 @@ function setupAgent(
         if (config?.state === "executing") {
           return {
             block: true,
-            reason: `Only ${config.designatedImplementer} can edit project files during execution. Use team_whiteboard_write or team_topic_write for discussion.`,
+            reason: `Only ${config.designatedImplementer} can edit project files during execution. Use team_whiteboard_write, team_topic_write, team_summary_write, or team_summary_verify for discussion.`,
           };
         } else {
           return {
             block: true,
-            reason: `Project file edits require consensus and \`/team execute <agent>\` authorization. Use team_whiteboard_write or team_topic_write for discussion.`,
+            reason: `Project file edits require consensus and \`/team execute <agent>\` authorization. Use team_whiteboard_write, team_topic_write, team_summary_write, or team_summary_verify for discussion.`,
           };
         }
       }
@@ -713,7 +785,7 @@ function setupAgent(
       if (isSessionPath(targetPath)) {
         return {
           block: true,
-          reason: "Do not use bash to write session files. Use team_whiteboard_write or team_topic_write.",
+          reason: "Do not use bash to write session files. Use team_whiteboard_write, team_topic_write, team_summary_write, or team_summary_verify.",
         };
       }
       // Project path: whitelist for non-implementers
@@ -745,15 +817,20 @@ function setupAgent(
       writeFileAtomic(settingsPath, JSON.stringify(settings, null, 2));
     } catch { /* best-effort settings */ }
 
-    // Persistent socket for push notifications (inbox delivery)
-    connectNotifySocket();
+    // Persistent socket for ops + push notifications (inbox delivery)
+    ensureOpsConnection();
+    // Poll safety net (Round 44): guarantees inbox delivery even if socket
+    // pushes are missed (e.g., agent connected after the push, socket died).
+    if (!inboxPollInterval) {
+      inboxPollInterval = setInterval(() => deliverInbox("poll"), 5000);
+    }
   });
 
   function buildNudgeMessage(state?: string): string {
     if (state === "verifying") {
-      return `⚙️ [NUDGE] You received team messages but haven't verified the summary using team_summary_write. Please use team_summary_write to approve (action: "approved") or request revisions (action: "revision_needed").`;
+      return `⚙️ [NUDGE] You received team messages but haven't verified the summary using team_summary_verify. Please use team_summary_verify to approve (action: "approved") or request revisions (action: "revision_needed").`;
     }
-    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_write). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. Cast your vote using team_vote (converged or needs_discussion).`;
+    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_verify). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. Cast your vote using team_vote (converged or needs_discussion).`;
   }
 
   let firstTurn = true;
@@ -782,7 +859,7 @@ function setupAgent(
   const TEAM_TOOL_NAMES = new Set([
     "write_inbox", "broadcast_message", "team_whiteboard_write",
     "team_topic_write", "team_vote", "team_silent",
-    "team_summary_write",
+    "team_summary_write", "team_summary_verify",
   ]);
 
   pi.on("agent_settled", async (_event, ctx) => {
@@ -808,11 +885,11 @@ function setupAgent(
       if (!Array.isArray(entries)) return false;
 
       // Per-state nudge tool configuration — no null defaults
-      // verifying: only team_summary_write counts
+      // verifying: only team_summary_verify counts (Round 96 rename)
       // active: any team tool EXCEPT team_silent
       // waiting states (converged/summarizing/executing/complete): any team tool
       const toolCfg = state === "verifying"
-        ? { require: new Set(["team_summary_write"]) }
+        ? { require: new Set(["team_summary_verify"]) }
         : state === "active"
         ? { exclude: new Set(["team_silent"]) }
         : { exclude: new Set<string>() };
@@ -884,11 +961,12 @@ function setupAgent(
 
   pi.on("session_shutdown", () => {
     if (inboxPollInterval) { clearInterval(inboxPollInterval); inboxPollInterval = null; }
-    if (notifyReconnectTimer) { clearTimeout(notifyReconnectTimer); notifyReconnectTimer = null; }
-    if (notifyConnection && !notifyConnection.destroyed) {
-      try { notifyConnection.destroy(); } catch { /* already closed */ }
+    if (opsReconnectTimer) { clearTimeout(opsReconnectTimer); opsReconnectTimer = null; }
+    clearPendingOps(new Error("session shutdown"));
+    if (opsConnection && !opsConnection.destroyed) {
+      try { opsConnection.destroy(); } catch { /* already closed */ }
     }
-    notifyConnection = null;
+    opsConnection = null;
   });
 }
 
@@ -901,7 +979,7 @@ function setupConductor(pi: ExtensionAPI): void {
     description: "Team mode: start, status, inject, execute, lock, stop, resume, list",
     handler: async (args, ctx) => {
       if (!args?.trim()) {
-        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> | list", "info");
+        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> | list | rust on|off", "info");
         return;
       }
 
@@ -1104,7 +1182,7 @@ function setupConductor(pi: ExtensionAPI): void {
           if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
           const session = sessions[0];
           // Reconcile: match setDesignatedImplementer() — allow active, verifying, and complete
-          if (session.state !== "active" && session.state !== "verifying" && session.state !== "complete") {
+          if (session.state !== "active" && session.state !== "verifying" && session.state !== "complete" && session.state !== "waiting_for_user") {
             ctx.ui.notify(`Cannot execute in state "${session.state}". Need active, verifying, or complete.`, "error");
             return;
           }
@@ -1129,8 +1207,32 @@ function setupConductor(pi: ExtensionAPI): void {
           return;
         }
 
+        case "rust": {
+          // Env-free Rust activation (Rounds 39-41). Marker file at
+          // {cwd}/.pi/team-sessions/.rust-active. One-way adoption per
+          // conductor ("once Rust, forever") — affects next start/resume.
+          const on = parts[1]?.toLowerCase();
+          const markerPath = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions", ".rust-active");
+          if (on === "on") {
+            fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+            fs.writeFileSync(markerPath, "1", "utf-8");
+            ctx.ui.notify("Rust core: ON. Will activate on next session start/resume.", "info");
+            return;
+          }
+          if (on === "off") {
+            // Emergency escape hatch only (delete marker + next start uses TS)
+            try { fs.unlinkSync(markerPath); } catch { /* already gone */ }
+            ctx.ui.notify("Rust core: OFF. Next session start/resume uses TS.", "info");
+            return;
+          }
+          // Bare /team rust — report current state
+          const state = fs.existsSync(markerPath) ? "ON" : "OFF";
+          ctx.ui.notify(`Rust core: ${state}. Usage: /team rust on|off`, "info");
+          return;
+        }
+
         default:
-          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock", "error");
+          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock, rust", "error");
       }
     },
   });

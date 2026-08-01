@@ -12,6 +12,11 @@ export function teamSessionsDir(cwd: string): string {
   return path.join(cwd, CONFIG_DIR_NAME, "team-sessions");
 }
 
+/** Rust-activation marker (Round 39-41): presence = Rust core is primary. */
+export function rustMarkerPath(cwd: string): string {
+  return path.join(teamSessionsDir(cwd), ".rust-active");
+}
+
 /** One team session directory */
 export function sessionDir(cwd: string, sessionId: string): string {
   return path.join(teamSessionsDir(cwd), sessionId);

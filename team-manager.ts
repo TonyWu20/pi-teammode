@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createServer, type Socket } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type AgentConfig,
@@ -125,12 +125,14 @@ export async function createTeam(
   P.ensureDirs(ctx.cwd, id);
 
   // Write session config
+  const rustActive = fs.existsSync(P.rustMarkerPath(ctx.cwd));
   const config = {
     id,
     topic,
     createdAt: Date.now(),
     agents,
     state: "forming" as TeamState,
+    rustActive,
   };
   writeFileAtomic(P.configPath(ctx.cwd, id), JSON.stringify(config, null, 2));
 
@@ -145,13 +147,14 @@ export async function createTeam(
     activeAgent: null,
     designatedImplementer: null,
     agentRuntimes: new Map(),
+    rustActive,
   };
 
   // Initialize whiteboard (canonical implementation in whiteboard.ts)
   initWhiteboard(session);
 
   // Start write server for cross-process serialization (before spawning agents)
-  startWriteServer(session);
+  startWriteServer(session); // fresh start — no --resume
 
   // Configure tmux pane border display
   spawnSync("tmux", ["set-option", "-g", "pane-border-status", "bottom"]);
@@ -666,18 +669,55 @@ function setTeamState(session: TeamSession, state: TeamState): void {
       cfg.designatedImplementer = null;
     }
     // Phase 0 item #5: append-only state event before snapshot write (atomic audit trail)
-    const stateEvent =
-      JSON.stringify({
-        type: "state_transition",
-        from: prev,
-        to: state,
-        ts: Date.now(),
-      }) + "\n";
+    // Round 110 fix (Beta 136 + Alpha 120): dedup idempotent on `to`.
+    // Under Rust-primary, Rust's durable SetTeamState appends the transition
+    // to state.jsonl BEFORE/AFTER pushing state:X to TS — the socket push
+    // can land before Rust's file write (main.rs:580 push, then append).
+    // A `last.from === prev` check is order-dependent and uses in-memory
+    // prev (stale after a stuck episode). Robust rule:
+    //   - if the FILE already ends at the target state → skip (idempotent,
+    //     order-independent — mirrors Rust's `prev != to_state` guard)
+    //   - else append with `from` derived from the FILE's last `to` (the
+    //     file is authoritative; keeps every line's from == prev line's to)
     const stateJsonlPath = path.join(
       P.sessionDir(process.cwd(), session.id),
       "state.jsonl",
     );
-    fs.appendFileSync(stateJsonlPath, stateEvent);
+    let fileLastTo: string | null = null;
+    try {
+      if (fs.existsSync(stateJsonlPath)) {
+        const lines = fs
+          .readFileSync(stateJsonlPath, "utf-8")
+          .split("\n")
+          .filter((l: string) => l.trim());
+        for (const l of lines) {
+          try {
+            const ev = JSON.parse(l);
+            if (ev && ev.type === "state_transition" && typeof ev.to === "string") {
+              fileLastTo = ev.to;
+            }
+          } catch {
+            /* skip corrupt line */
+          }
+        }
+      }
+    } catch {
+      /* best-effort dedup — append on any read failure */
+    }
+    const skipAppend = fileLastTo === state;
+    if (!skipAppend) {
+      // `from` = the file's last `to` (authoritative), fallback to in-memory
+      // prev only when the file is empty/unknown.
+      const fromState = fileLastTo ?? prev;
+      const stateEvent =
+        JSON.stringify({
+          type: "state_transition",
+          from: fromState,
+          to: state,
+          ts: Date.now(),
+        }) + "\n";
+      fs.appendFileSync(stateJsonlPath, stateEvent);
+    }
 
     writeFileAtomic(
       P.configPath(process.cwd(), session.id),
@@ -1259,6 +1299,30 @@ function checkVerificationComplete(session: TeamSession): void {
   if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
   const summaryRound = lastConsensus.round;
 
+  // Round 116 (Layer 2, Gamma 197, defense-in-depth): round-guard. If the
+  // session was RESUMED after this round already completed (state.jsonl
+  // shows complete), do not re-verify the stale summary — re-entering
+  // verifying would re-fire the completion notify and stick the session at
+  // complete. The completed round must not be replayed.
+  try {
+    const sjl = path.join(session.whiteboardDir, "state.jsonl");
+    if (fs.existsSync(sjl)) {
+      const lines = fs
+        .readFileSync(sjl, "utf-8")
+        .split("\n")
+        .filter((l: string) => l.trim());
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const ev = JSON.parse(lines[i]);
+        if (ev && ev.type === "state_transition") {
+          if (ev.to === "complete") return; // round already completed
+          break; // only inspect the last transition chain
+        }
+      }
+    }
+  } catch {
+    /* best-effort guard — proceed if unreadable */
+  }
+
   // Phase 0 item #10: auto-recover if stuck in verifying > 5 min without summary file.
   const summaryFile = `summary-${summaryRound}.md`;
   const summaryExists = fs.existsSync(
@@ -1407,12 +1471,9 @@ function checkVerificationComplete(session: TeamSession): void {
   if (approvals >= neededApprovals) {
     setTeamState(session, "complete");
     updateWhiteboardStatus(session, `Complete (round ${summaryRound})`);
-    if (conductorCtx) {
-      conductorCtx.ui.notify(
-        `Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${summaryRound}.md`,
-        "info",
-      );
-    }
+    // Round 121: shared helper — one source of truth (also fires from the
+    // conductor handler under Rust-primary).
+    notifyDiscussionComplete(session);
     broadcastToAll(
       session,
       "conductor",
@@ -1422,6 +1483,27 @@ function checkVerificationComplete(session: TeamSession): void {
 }
 
 // ── Human injection ────────────────────────────────────────
+
+/// Round 121 (conductor 551): completion notify — one source of truth.
+/// TS's checkVerificationComplete (line 1452) is the TS-only path; under
+/// Rust-primary, the conductor handler applies state:complete but never
+/// notifies, so the stale "Agents are verifying" toast persists. Resolve
+/// the round from consensus events (exact parity with line 1452's text).
+function notifyDiscussionComplete(session: TeamSession): void {
+  if (!conductorCtx) return;
+  const events = readConsensusEvents(session);
+  const lastConsensus = [...events]
+    .reverse()
+    .find((e) => e.type === "consensus_reached");
+  const round =
+    lastConsensus && lastConsensus.type === "consensus_reached"
+      ? lastConsensus.round
+      : 1;
+  conductorCtx.ui.notify(
+    `Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${round}.md`,
+    "info",
+  );
+}
 
 export async function injectHumanMessage(
   session: TeamSession,
@@ -1526,6 +1608,41 @@ export async function stopTeam(session: TeamSession): Promise<void> {
     }
   }
 
+  // Phase 3 rewiring: kill the Rust core child if it's the primary
+  const rustCore = (session as any).rustCore;
+  if (rustCore && typeof rustCore.kill === "function") {
+    try {
+      rustCore.kill();
+    } catch {
+      /* already dead */
+    }
+  }
+  // Round 46/53: close the conductor channel
+  const conductorChannel = (session as any).conductorChannel;
+  if (conductorChannel && typeof conductorChannel.destroy === "function") {
+    try {
+      conductorChannel.destroy();
+    } catch {
+      /* already closed */
+    }
+  }
+  // Bug 2 fix: also kill via PID file — covers reload-orphaned children
+  // whose session reference (rustCore) was lost when the extension reloaded.
+  const pidPath = (session as any).rustPidPath || path.join(session.whiteboardDir, "rust.pid");
+  try {
+    const pid = parseInt(fs.readFileSync(pidPath, "utf-8"), 10);
+    if (pid && pid !== process.pid) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        /* not running */
+      }
+    }
+    fs.unlinkSync(pidPath);
+  } catch {
+    /* no pid file */
+  }
+
   // Stop dashboard
   stopDashboard();
 
@@ -1544,6 +1661,16 @@ export async function resumeSession(
   const config = JSON.parse(fs.readFileSync(configPath_, "utf-8"));
   const wbContent = readFileRaw(P.whiteboardPath(ctx.cwd, sessionId));
 
+  // Env-free rust config (Rounds 39-41): marker file is authoritative at
+  // resume too. Presence of {cwd}/.pi/team-sessions/.rust-active = Rust primary.
+  // One-way adoption per conductor ("once Rust, forever") — read fresh at
+  // every start/resume, no live flip.
+  const markerRust = fs.existsSync(P.rustMarkerPath(ctx.cwd));
+  if (markerRust !== (config.rustActive === true)) {
+    config.rustActive = markerRust;
+    writeFileAtomic(configPath_, JSON.stringify(config, null, 2));
+  }
+
   const session: TeamSession = {
     id: sessionId,
     startedAt: config.createdAt,
@@ -1555,6 +1682,7 @@ export async function resumeSession(
     activeAgent: null,
     designatedImplementer: config.designatedImplementer || null,
     agentRuntimes: new Map(),
+    rustActive: markerRust,
   };
 
   // Kill any stale agent panes from a previous run
@@ -1609,7 +1737,7 @@ export async function resumeSession(
 
   sessions.set(sessionId, session);
   startWatcher(session, ctx);
-  startWriteServer(session); // restart socket server for resumed session
+  startWriteServer(session, { resume: true }); // restart socket server for resumed session
 
   ctx.ui.setStatus(
     "teammode",
@@ -1767,7 +1895,370 @@ function socketPath(session: TeamSession): string {
   return path.join(session.whiteboardDir, "write.sock");
 }
 
-function startWriteServer(session: TeamSession): void {
+/** Locate the Rust core binary (Phase 3 rewiring). */
+function findRustBinary(): string | null {
+  const candidates = [
+    // In-repo release build (dev)
+    path.join(process.cwd(), "pi-teammode-core", "target", "release", "pi-teammode-core"),
+    // Prebuilt binary alongside the extension
+    path.join(process.cwd(), "pi-teammode-core", "target", "debug", "pi-teammode-core"),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      /* skip */
+    }
+  }
+  return null;
+}
+
+/**
+ * Phase 3 rewiring: spawn the Rust core as primary socket owner.
+ *
+ * Flow (converged Rounds 33-36, all 3 agents):
+ * 1. Spawn Rust binary → it binds write.sock (all 7 ops, full parity)
+ * 2. Health check: wait for socket file + get_state probe
+ * 3. On Rust exit: logError, unlink stale socket, TS rebinds (fallback)
+ * 4. No runtime double-swap — once TS takes over, stay TS for the session
+ *
+ * Returns true if Rust is now the primary; false if fallback to TS.
+ */
+function startRustCore(
+  session: TeamSession,
+  startTSServer: () => void,
+  opts?: { resume?: boolean },
+): boolean {
+  const binary = findRustBinary();
+  if (!binary) {
+    logError(process.cwd(), session.id, {
+      code: "RUST_BINARY_MISSING",
+      message: "Rust core binary not found — falling back to TS socket server",
+      recovery: RecoveryHint.Retry,
+      context: "startRustCore",
+    });
+    return false;
+  }
+
+  const sockPath = socketPath(session);
+  // Remove stale socket file from a previous session
+  try {
+    fs.unlinkSync(sockPath);
+  } catch {
+    /* didn't exist */
+  }
+
+  // Bug 2 fix (Beta 060): PID file + kill-stale orphan. A /reload kills the
+  // extension but orphans the Rust child (separate process). Without this,
+  // resume spawns Rust #2 and two processes append the same jsonl files.
+  const pidPath = path.join(session.whiteboardDir, "rust.pid");
+  try {
+    const oldPid = parseInt(fs.readFileSync(pidPath, "utf-8"), 10);
+    if (oldPid && oldPid !== process.pid) {
+      try {
+        process.kill(oldPid, "SIGTERM");
+      } catch {
+        /* not running — stale pid file */
+      }
+    }
+  } catch {
+    /* no pid file */
+  }
+
+  // Round 116 (conductor 525): pass the resume context explicitly. Rust
+  // must not infer start-vs-resume from state.jsonl — a derived
+  // complete/stopped would gate all votes until TS's racy reset lands.
+  const args = [
+    "--whiteboard-dir",
+    session.whiteboardDir,
+    "--socket-path",
+    sockPath,
+    ...(opts?.resume ? ["--resume"] : []),
+  ];
+  const child = spawn(binary, args, {
+    stdio: "ignore",
+  });
+  // Write PID file AFTER successful spawn (child.pid is set)
+  try {
+    fs.writeFileSync(pidPath, String(child.pid ?? ""));
+  } catch {
+    /* best-effort */
+  }
+  (session as any).rustCore = child;
+  (session as any).rustPidPath = pidPath;
+
+  // Startup probe: wait for socket file (bounded), then get_state probe.
+  // Distinguishes "Rust slow" from "Rust broken" — if the socket never
+  // appears, TS binds BEFORE any agent connects.
+  const probeDeadline = Date.now() + 3000;
+  const probe = (): void => {
+    if (child.exitCode !== null) {
+      // Rust died before binding — fall back immediately
+      logError(process.cwd(), session.id, {
+        code: "RUST_STARTUP_FAILED",
+        message: "Rust core exited before binding socket — falling back to TS",
+        recovery: RecoveryHint.Retry,
+        context: "startRustCore",
+      });
+      startTSServer();
+      return;
+    }
+    if (fs.existsSync(sockPath)) {
+      // Socket exists — probe get_state to confirm healthy
+      const probeConn = createConnection(sockPath);
+      let probed = false;
+      probeConn.on("connect", () => {
+        probeConn.write(JSON.stringify({ op: "get_state" }) + "\n");
+      });
+      probeConn.on("data", (d: Buffer) => {
+        if (!probed) {
+          probed = true;
+          probeConn.destroy();
+          // Round 44: route operational message to the TUI via notify
+          // (conductor 253) instead of dumping to stderr.
+          if (conductorCtx) {
+            conductorCtx.ui.notify(
+              `⚡ Rust core primary on ${sockPath}`,
+              "info",
+            );
+          }
+        }
+      });
+      probeConn.on("error", () => {
+        if (!probed) {
+          probeConn.destroy();
+          if (Date.now() < probeDeadline) {
+            setTimeout(probe, 100);
+          } else {
+            startTSServer();
+          }
+        }
+      });
+      return;
+    }
+    if (Date.now() < probeDeadline) {
+      setTimeout(probe, 100);
+    } else {
+      // Socket never appeared — Rust is broken, not slow
+      logError(process.cwd(), session.id, {
+        code: "RUST_STARTUP_TIMEOUT",
+        message: "Rust core socket did not appear within 3s — falling back to TS",
+        recovery: RecoveryHint.Retry,
+        context: "startRustCore",
+      });
+      child.kill();
+      startTSServer();
+    }
+  };
+
+  // Fallback trigger: child.on('exit') is the death detector. On exit,
+  // unlink the stale socket and let TS rebind within the agent 5s window.
+  child.on("exit", (code, signal) => {
+    (session as any).rustCore = undefined;
+    // Bug 2 fix: clean up PID file on exit
+    try {
+      fs.unlinkSync(pidPath);
+    } catch {
+      /* already gone */
+    }
+    if (child.killed) {
+      // Intentional kill during startup timeout — TS already handling
+      return;
+    }
+    logError(process.cwd(), session.id, {
+      code: "RUST_CORE_EXITED",
+      message: `Rust core exited (code=${code ?? "?"}, signal=${signal ?? "none"}) — TS takes over socket`,
+      recovery: RecoveryHint.Retry,
+      context: "startRustCore",
+    });
+    // No double-swap: only take over if TS isn't already serving
+    if (!(session as any).writeServer) {
+      try {
+        fs.unlinkSync(sockPath);
+      } catch {
+        /* stale socket may already be gone */
+      }
+      startTSServer();
+    }
+  });
+
+  setTimeout(probe, 50);
+  return true;
+}
+
+function startWriteServer(session: TeamSession, opts?: { resume?: boolean }): void {
+  const rustActive = (session as any).rustActive === true;
+
+  // Phase 3 rewiring: if rustActive, Rust owns the socket as primary.
+  if (rustActive) {
+    const tookOver = startRustCore(session, () => {
+      startTSWriteServer(session);
+    }, opts);
+    // If startRustCore returned false (no binary), fall back immediately.
+    // If true, Rust owns the socket — TS server starts only on Rust exit.
+    if (!tookOver) {
+      startTSWriteServer(session);
+    } else {
+      // Round 46/53: TS subscribes as conductor to receive Rust's
+      // NotifyConductor/status pushes over the socket channel.
+      connectConductorChannel(session);
+    }
+    return;
+  }
+
+  // Default: TS owns the socket (proven path, rustActive default OFF)
+  startTSWriteServer(session);
+}
+
+/**
+ * Round 46/53: conductor channel — TS extension connects to Rust's socket
+ * as agent:"conductor", receives NotifyConductor/UpdateWhiteboardStatus/
+ * WriteInbox pushes, and applies them to the TUI + whiteboard.
+ */
+function connectConductorChannel(session: TeamSession): void {
+  const sockPath = socketPath(session);
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = (): void => {
+    const sock = createConnection(sockPath);
+    (session as any).conductorChannel = sock;
+    let buf = "";
+    sock.on("connect", () => {
+      sock.write(JSON.stringify({ op: "subscribe", agent: "conductor" }) + "\n");
+      // Round 110 fix (Gamma 176): durable state resync. Socket-only state
+      // pushes are lossy — if pushes arrived while this channel was down,
+      // TS's in-memory state diverges from state.jsonl (the conductor's
+      // stuck-at-verifying report). On every (re)connect, re-derive the
+      // current state from state.jsonl and re-sync.
+      try {
+        const sjl = path.join(session.whiteboardDir, "state.jsonl");
+        if (fs.existsSync(sjl)) {
+          const lines = fs
+            .readFileSync(sjl, "utf-8")
+            .split("\n")
+            .filter((l) => l.trim());
+          let lastTo: string | null = null;
+          for (const l of lines) {
+            try {
+              const ev = JSON.parse(l);
+              if (ev && ev.type === "state_transition" && typeof ev.to === "string") {
+                lastTo = ev.to;
+              }
+            } catch {
+              /* skip corrupt line */
+            }
+          }
+          if (lastTo && lastTo !== session.state) {
+            try {
+              setTeamState(session, lastTo as TeamState);
+            } catch {
+              // TS table may reject (e.g. stopped→active needs user action);
+              // log for audit but don't crash the channel.
+              logError(process.cwd(), session.id, {
+                code: "CONDUCTOR_RESYNC_REJECTED",
+                message: `Resync state ${session.state} → ${lastTo} rejected by TS transition table`,
+                recovery: RecoveryHint.Correct,
+                context: "conductor_channel_resync",
+              });
+            }
+          }
+        }
+      } catch {
+        /* best-effort resync */
+      }
+    });
+    sock.on("data", (data: Buffer) => {
+      buf += data.toString();
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.op === "conductor_notify") {
+          const message = String(msg.message ?? "");
+          // State directive (state:new_state) → apply; status: → status bar; else TUI notify
+          if (message.startsWith("state:")) {
+            const newState = message.slice("state:".length);
+            // Round 132 (conductor 594): reopen-notify. Track the previous
+            // state so a complete→active reset supersedes the stale
+            // "Discussion complete!" toast with a resumed notice.
+            const prevState = session.state;
+            try {
+              setTeamState(session, newState as TeamState);
+              // Round 121 (conductor 551): under Rust-primary, TS's
+              // checkVerificationComplete never runs (Rust drives the
+              // completion) — emit the superseding notify at the choke
+              // point so the stale "Agents are verifying" toast is
+              // replaced by "Discussion complete!".
+              if (newState === "complete") {
+                notifyDiscussionComplete(session);
+              } else if (newState === "active" && prevState === "complete") {
+                if (conductorCtx) {
+                  conductorCtx.ui.notify(
+                    `Team ${session.id}: Active — discussion resumed.`,
+                    "info",
+                  );
+                }
+              }
+            } catch (e) {
+              // Round 94 fix: log instead of silently swallowing — future
+              // desyncs leave an audit trail.
+              logError(process.cwd(), session.id, {
+                code: "CONDUCTOR_STATE_APPLY_FAILED",
+                message: `Failed to apply state ${newState}: ${String(e)}`,
+                recovery: RecoveryHint.Correct,
+                context: "conductor_notify",
+              });
+            }
+            updateWhiteboardStatus(session, newState);
+          } else if (message.startsWith("status:")) {
+            // Round 94 fix: bare status messages were toasted and lost —
+            // the status bar never updated (stuck at "verifying"). Route
+            // status: prefixed messages to updateWhiteboardStatus.
+            updateWhiteboardStatus(session, message.slice("status:".length));
+          } else {
+            if (conductorCtx) {
+              conductorCtx.ui.notify(`⚡ ${message}`, "info");
+            }
+          }
+        } else if (msg.op === "inbox_write") {
+          // Rust asked TS to deliver an inbox message
+          writeInbox(session, msg.to, {
+            from: "conductor",
+            text: String(msg.message ?? ""),
+            timestamp: new Date().toISOString(),
+            read: false,
+          });
+        }
+      }
+    });
+    // Round 53 follow-up: conductor channel must reconnect. The empty error
+    // handler + missing close handler left the conductor permanently blind
+    // after any disconnect. Mirror the opsConnection 5s reconnect pattern.
+    const scheduleReconnect = (): void => {
+      (session as any).conductorChannel = undefined;
+      if (!reconnectTimer) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, 5000);
+      }
+    };
+    sock.on("error", scheduleReconnect);
+    sock.on("close", scheduleReconnect);
+  };
+
+  connect();
+}
+
+/** The existing TS socket server (now the fallback path). */
+function startTSWriteServer(session: TeamSession): void {
   const sockPath = socketPath(session);
   // Remove stale socket file if present
   try {
@@ -1894,6 +2385,24 @@ export function notifyAgent(
   agentName: string,
   type: string,
 ): void {
+  // Round 46/53: under rustActive, the notify must route through Rust's
+  // parity-tested notify_channels registry (TS's agentSockets map is empty
+  // because TS's server never started).
+  if ((session as any).rustActive === true) {
+    const sockPath = socketPath(session);
+    const sock = createConnection(sockPath);
+    sock.on("connect", () => {
+      sock.write(
+        JSON.stringify({ op: "notify", agent: agentName, type }) + "\n",
+      );
+    });
+    sock.on("error", () => {
+      /* Rust down — inbox poll fallback delivers */
+    });
+    // Connection is fire-and-forget; close after a short grace period
+    setTimeout(() => { try { sock.destroy(); } catch { /* closed */ } }, 2000);
+    return;
+  }
   const agentSockets = (session as any).agentSockets as
     | Map<string, Socket>
     | undefined;
@@ -1912,6 +2421,17 @@ export function notifyAgent(
         agent: agentName,
       });
     }
+  } else {
+    // Round 44: silent drop was invisible. Log it — the inbox poll
+    // fallback (agent side) will still deliver, but the failure must
+    // be observable, not FP-010 class.
+    logError(process.cwd(), session.id, {
+      code: "NOTIFY_NO_SOCKET",
+      message: `No active socket for ${agentName} — inbox poll fallback will deliver`,
+      recovery: RecoveryHint.Retry,
+      context: "notifyAgent",
+      agent: agentName,
+    });
   }
 }
 

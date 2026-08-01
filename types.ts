@@ -183,6 +183,10 @@ export interface TeamSession {
   lastWhiteboardUpdate: number;
   activeAgent: string | null; // currently composing agent (simple mutex)
   designatedImplementer: string | null; // agent with edit permission during executing state
+  /** Phase 3 rewiring: if true, the Rust core owns write.sock (primary). */
+  rustActive?: boolean;
+  /** Phase 3 rewiring: the spawned Rust child process (if primary). */
+  rustCore?: import("node:child_process").ChildProcess;
   /** Monotonic timestamp for watcher suppression (process.hrtime.bigint). Immune to NTP skew. */
   watcherSuppressUntil?: bigint;
 }
