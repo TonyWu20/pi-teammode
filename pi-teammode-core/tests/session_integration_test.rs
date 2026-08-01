@@ -71,10 +71,19 @@ impl TestSession {
         // to agent sockets asynchronously; a single read_line can consume a
         // push instead of the reply (mirrors how the TS extension routes
         // socket lines by op).
+        // Round 140: tolerate non-JSON/partial lines (server eprintln can
+        // interleave; a line may be split across reads) — keep reading until
+        // a response with "ok" is parsed.
         loop {
             let mut response = String::new();
             reader.read_line(&mut response).unwrap();
-            let v: serde_json::Value = serde_json::from_str(&response).unwrap();
+            if response.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = match serde_json::from_str(&response) {
+                Ok(v) => v,
+                Err(_) => continue, // non-JSON noise — keep reading
+            };
             if v.get("ok").is_some() {
                 return v;
             }

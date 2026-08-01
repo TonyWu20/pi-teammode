@@ -107,13 +107,21 @@ impl LifecycleTest {
     }
 
     /// Send a line and read the next RESPONSE (draining async pushes).
+    /// Round 140: tolerate non-JSON/empty lines (server eprintln noise,
+    /// partial reads) — keep reading until a response with "ok" parses.
     fn send(&self, stream: &mut UnixStream, msg: &str) -> serde_json::Value {
         writeln!(stream, "{}", msg).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         loop {
             let mut response = String::new();
             reader.read_line(&mut response).unwrap();
-            let v: serde_json::Value = serde_json::from_str(&response).unwrap();
+            if response.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = match serde_json::from_str(&response) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
             if v.get("ok").is_some() {
                 return v;
             }

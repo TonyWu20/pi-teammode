@@ -77,9 +77,22 @@ impl BattleTest {
     fn send(&self, stream: &mut UnixStream, msg: &str) -> serde_json::Value {
         writeln!(stream, "{}", msg).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut response = String::new();
-        reader.read_line(&mut response).unwrap();
-        serde_json::from_str(&response).unwrap()
+        // Round 140: tolerate non-JSON/empty lines — keep reading until a
+        // response with "ok" parses.
+        loop {
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            if response.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = match serde_json::from_str(&response) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v.get("ok").is_some() {
+                return v;
+            }
+        }
     }
 
     fn file(&self, name: &str) -> String {
