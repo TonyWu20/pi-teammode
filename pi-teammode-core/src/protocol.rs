@@ -1,30 +1,105 @@
 use serde::{Deserialize, Serialize};
 
+// ── Semantic Newtypes ───────────────────────────────────────
+// Prevents mixing up semantically different String values at compile time.
+
+/// Agent identity — prevents passing state name, reason, or path where agent expected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentName(pub String);
+
+impl std::ops::Deref for AgentName {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+
+impl std::fmt::Display for AgentName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<&str> for AgentName {
+    fn from(s: &str) -> Self { AgentName(s.to_string()) }
+}
+
+/// Binary-upgrade-safe state name (from/to in StateTransition).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateName(pub String);
+
+impl std::ops::Deref for StateName {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+
+impl std::fmt::Display for StateName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<&str> for StateName {
+    fn from(s: &str) -> Self { StateName(s.to_string()) }
+}
+
+/// Actor identity (agent or system) for state transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorName(pub String);
+
+impl std::ops::Deref for ActorName {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+
+impl ActorName {
+    pub fn system() -> Self { ActorName("system".into()) }
+}
+
+impl From<&str> for ActorName {
+    fn from(s: &str) -> Self { ActorName(s.to_string()) }
+}
+
+/// Trigger reason for a state transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trigger(pub String);
+
+impl std::ops::Deref for Trigger {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+
+impl Trigger {
+    pub fn unknown() -> Self { Trigger("unknown".into()) }
+}
+
+impl From<&str> for Trigger {
+    fn from(s: &str) -> Self { Trigger(s.to_string()) }
+}
+
 /// Messages sent by agents to the Rust socket server.
 /// Discriminated by the `op` field — matches TS `write.sock` format exactly.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum ClientMessage {
     #[serde(rename = "subscribe")]
-    Subscribe { agent: String },
+    Subscribe { agent: AgentName },
 
     #[serde(rename = "notify")]
     Notify {
-        agent: String,
+        agent: AgentName,
         #[serde(rename = "type")]
         notify_type: Option<String>,
     },
 
     #[serde(rename = "vote")]
     Vote {
-        agent: String,
+        agent: AgentName,
         vote: VoteType,
         reason: Option<String>,
     },
 
     #[serde(rename = "summary_verify")]
     SummaryVerify {
-        agent: String,
+        agent: AgentName,
         action: VerifyAction,
         comment: Option<String>,
     },
@@ -33,15 +108,19 @@ pub enum ClientMessage {
     WhiteboardWrite {
         section: String,
         content: String,
-        agent: String,
+        agent: AgentName,
     },
 
     #[serde(rename = "topic_write")]
     TopicWrite {
         path: String,
         content: String,
+        /// TS sends camelCase `replyTo` (index.ts:389).
+        /// Wire bug found (Round 31): without the rename, deny_unknown_fields
+        /// rejected every real topic_write with PARSE_ERROR.
+        #[serde(rename = "replyTo")]
         reply_to: Option<String>,
-        agent: String,
+        agent: AgentName,
     },
 
     #[serde(rename = "get_state")]
@@ -114,7 +193,7 @@ pub enum ConsensusEvent {
     RoundStart { round: u32, ts: u64 },
     Vote {
         round: u32,
-        agent: String,
+        agent: AgentName,
         vote: VoteType,
         reason: Option<String>,
         ts: u64,
@@ -122,25 +201,40 @@ pub enum ConsensusEvent {
     ConsensusReached {
         round: u32,
         outcome: ConsensusOutcomeTag,
-        voters: Vec<String>,
+        voters: Vec<AgentName>,
         ts: u64,
     },
     /// Legacy event type written by TS fallback. Tolerated, not produced by Rust.
     #[serde(rename = "final_call")]
     FinalCall { round: u32, ts: u64 },
+    /// Round 128 (conductor 567, Read C): guidance-void marker. Appended
+    /// when new conductor guidance voids an in-flight round. NOT a
+    /// ConsensusReached — the round counter holds (re-vote in the SAME
+    /// round), unlike a real dissent (ConsensusReached{NeedsDiscussion}
+    /// which advances). The reference (consensus_reference_ts) reads it for
+    /// the one-shot guarantee.
+    #[serde(rename = "round_voided")]
+    RoundVoided {
+        round: u32,
+        ts: u64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// TS execution lifecycle events. Tolerated, not produced by Rust.
     #[serde(rename = "execution_begin")]
-    ExecutionBegin { agent: String, ts: u64 },
+    ExecutionBegin { agent: AgentName, ts: u64 },
     #[serde(rename = "execution_end")]
-    ExecutionEnd { agent: String, ts: u64 },
+    ExecutionEnd { agent: AgentName, ts: u64 },
     /// State transition event — Phase 2 FSM checkpoint.
-    /// from/to are String (not SessionState) for version tolerance across binary upgrades.
+    /// from/to are StateName for version tolerance across binary upgrades.
     #[serde(rename = "state_transition")]
     StateTransition {
-        from: String,
-        to: String,
-        trigger: String,
-        actor: String,
+        from: StateName,
+        to: StateName,
+        #[serde(default = "Trigger::unknown")]
+        trigger: Trigger,
+        #[serde(default = "ActorName::system")]
+        actor: ActorName,
         ts: u64,
     },
     /// Catch-all for any other TS-specific event types.
@@ -183,7 +277,16 @@ mod tests {
     fn state_transition_deserialized() {
         let json = r#"{"type":"state_transition","from":"active","to":"converged","trigger":"consensus_reached","actor":"system","ts":1000}"#;
         let event: ConsensusEvent = serde_json::from_str(json).unwrap();
-        assert!(matches!(event, ConsensusEvent::StateTransition { from, to, .. } if from == "active" && to == "converged"));
+        assert!(matches!(event, ConsensusEvent::StateTransition { ref from, ref to, .. } if from.0 == "active" && to.0 == "converged"));
+    }
+
+    #[test]
+    fn state_transition_tolerates_missing_trigger_actor() {
+        // TS writes without trigger/actor — must deserialize with defaults
+        let json = r#"{"type":"state_transition","from":"active","to":"converged","ts":1000}"#;
+        let event: ConsensusEvent = serde_json::from_str(json).unwrap();
+        assert!(matches!(event, ConsensusEvent::StateTransition { ref from, ref to, ref trigger, ref actor, .. }
+            if from.0 == "active" && to.0 == "converged" && trigger.0 == "unknown" && actor.0 == "system"));
     }
 }
 

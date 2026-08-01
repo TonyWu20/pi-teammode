@@ -1,3 +1,4 @@
+use crate::protocol::{AgentName, StateName};
 use thiserror::Error;
 
 /// Structured error types for pi-teammode consensus engine.
@@ -20,7 +21,7 @@ pub enum TeamError {
     LockPoisoned(String),
 
     #[error("Invalid vote from unknown agent: {agent}")]
-    InvalidVote { agent: String },
+    InvalidVote { agent: AgentName },
 
     #[error("Round already concluded (round {0})")]
     RoundStale(u32),
@@ -38,7 +39,7 @@ pub enum TeamError {
     PayloadTooLarge { size: usize, max: usize },
 
     #[error("Invalid state transition: {from} → {to}")]
-    InvalidTransition { from: String, to: String },
+    InvalidTransition { from: StateName, to: StateName },
 }
 
 impl TeamError {
@@ -148,16 +149,28 @@ mod tests {
     }
 
     #[test]
-    fn invalid_transition_check() {
-        let err = TeamError::InvalidTransition {
-            from: "active".into(),
-            to: "complete".into(),
+    fn invalid_transition_via_fsm() {
+        // Integration test: call actual FSM validator, then verify error contract
+        use crate::fsm::{SessionState, validate_transition};
+        let result = validate_transition(
+            SessionState::Active,
+            SessionState::Complete,  // Active→Complete is forbidden
+        );
+        assert!(result.is_err());
+        let transition_err = result.unwrap_err();
+        assert_eq!(transition_err.from, SessionState::Active);
+        assert_eq!(transition_err.to, SessionState::Complete);
+        // Verify the FSM error converts to the correct wire protocol error
+        let team_err = TeamError::InvalidTransition {
+            from: StateName(format!("{:?}", transition_err.from)),
+            to: StateName(format!("{:?}", transition_err.to)),
         };
-        assert_eq!(err.code(), "INVALID_TRANSITION");
-        assert!(err.recoverable());
-        assert!(err.suggestion().unwrap().contains("session state"));
-        assert!(err.to_string().contains("active"));
-        assert!(err.to_string().contains("complete"));
+        assert_eq!(team_err.code(), "INVALID_TRANSITION");
+        assert!(team_err.recoverable());
+        assert!(team_err.suggestion().unwrap().contains("session state"));
+        let resp: crate::protocol::ServerResponse = team_err.into();
+        assert!(!resp.ok);
+        assert_eq!(resp.code.as_deref(), Some("INVALID_TRANSITION"));
     }
 
     #[test]
