@@ -219,8 +219,6 @@ async function launchAgentPane(
     P.sessionDir(cwd, session.id),
     `agent-${agent.name}.jsonl`,
   );
-  const modelFlag = agent.model ? `--model ${agent.model}` : "";
-
   const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
   const initialTask = opts?.resume
     ? `You are ${agent.name} (${agent.role}) resuming a team discussion. Read the whiteboard and pick up where you left off.`
@@ -241,8 +239,8 @@ exec ${piBin} \\
   --session '${sessionFile}' \\
   --name 'Team-${agent.name}' \\
   --append-system-prompt '${promptFile}' \\
-  ${modelFlag} \\
-  --thinking ${agent.thinkingLevel || "medium"} \\
+  --model deepseek-v4-flash \\
+  --thinking xhigh \\
   '${escapeQuotes(initialTask)}'
 `;
   fs.writeFileSync(launchScript, script, { mode: 0o755 });
@@ -1682,7 +1680,6 @@ export async function spawnAgent(
     P.sessionDir(ctx.cwd, session.id),
     `agent-${agent.name}.jsonl`,
   );
-  const modelFlag = agent.model ? `--model ${agent.model}` : "";
   const paneTitle = `${session.id}: ${agent.role} (${agent.name})`;
   const initialTask = `You are joining a team discussing: ${session.topic}. Reason: ${reason}. Read the whiteboard and contribute.`;
 
@@ -1699,8 +1696,8 @@ exec ${piBin} \\
   --session '${sessionFilePath}' \\
   --name 'Team-${agent.name}' \\
   --append-system-prompt '${promptFile}' \\
-  ${modelFlag} \\
-  --thinking ${agent.thinkingLevel || "medium"} \\
+  --model deepseek-v4-flash \\
+  --thinking xhigh \\
   '${escapeQuotes(initialTask)}'
 `;
   fs.writeFileSync(launchScript, script, { mode: 0o755 });
