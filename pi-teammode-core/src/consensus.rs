@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::protocol::{ConsensusEvent, ConsensusOutcomeTag, VoteType};
+use crate::protocol::{AgentName, ConsensusEvent, ConsensusOutcomeTag, VoteType};
 
 /// Result of checking consensus from a sequence of events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub enum ConsensusOutcome {
 /// A single agent's vote record.
 #[derive(Debug, Clone)]
 pub struct VoteRecord {
-    pub agent: String,
+    pub agent: AgentName,
     pub vote: VoteType,
     pub reason: Option<String>,
     pub ts: u64,
@@ -55,6 +55,11 @@ fn event_round(event: &ConsensusEvent) -> Option<u32> {
         ConsensusEvent::Vote { round, .. } => Some(*round),
         ConsensusEvent::ConsensusReached { round, .. } => Some(*round),
         ConsensusEvent::FinalCall { round, .. } => Some(*round),
+        // Round 128 (Read C): RoundVoided MUST return Some(round) — the
+        // voided round number stays visible to current_round's max_round so
+        // the counter holds at the voided round (re-vote in the SAME round).
+        // Returning None would roll the counter back to the previous round.
+        ConsensusEvent::RoundVoided { round, .. } => Some(*round),
     ConsensusEvent::ExecutionBegin { .. } => None,
     ConsensusEvent::ExecutionEnd { .. } => None,
     ConsensusEvent::StateTransition { .. } => None,
@@ -66,9 +71,9 @@ fn event_round(event: &ConsensusEvent) -> Option<u32> {
 pub fn round_votes(
     events: &[ConsensusEvent],
     round: u32,
-    active_agents: &HashSet<String>,
+    active_agents: &HashSet<AgentName>,
 ) -> Vec<VoteRecord> {
-    let mut latest_per_agent: HashMap<String, VoteRecord> = HashMap::new();
+    let mut latest_per_agent: HashMap<AgentName, VoteRecord> = HashMap::new();
     for event in events {
         if let ConsensusEvent::Vote {
             round: r,
@@ -78,14 +83,14 @@ pub fn round_votes(
             ts,
         } = event
         {
-            if *r == round && active_agents.contains(agent.as_str()) {
+            if *r == round && active_agents.contains(agent) {
                 let record = VoteRecord {
                     agent: agent.clone(),
                     vote: *vote,
                     reason: reason.clone(),
                     ts: *ts,
                 };
-                if let Some(existing) = latest_per_agent.get(agent.as_str()) {
+                if let Some(existing) = latest_per_agent.get(agent) {
                     if *ts > existing.ts {
                         latest_per_agent.insert(agent.clone(), record);
                     }
@@ -111,7 +116,8 @@ pub fn has_consensus_reached(events: &[ConsensusEvent], round: u32) -> bool {
 /// Returns (outcome, side_effects) — side effects are declared, not executed.
 pub fn check_consensus(
     events: &[ConsensusEvent],
-    active_agents: &HashSet<String>,
+    active_agents: &HashSet<AgentName>,
+    now: u64,
 ) -> (ConsensusOutcome, Vec<crate::protocol::SideEffect>) {
     let round = current_round(events);
     let total = active_agents.len();
@@ -133,46 +139,238 @@ pub fn check_consensus(
 
     // Wait for all agents to vote before determining outcome
     if votes.len() < total {
+        // Gap 11 (G2): TS notifies at 60% convergence (team-manager.ts:1255-1260):
+        // "Round X building — N/M converged". Partial-vote progress notification.
+        if total > 0 && converged >= (total as f64 * 0.6).ceil() as usize && converged > 0 {
+            return (
+                ConsensusOutcome::NoChange,
+                vec![crate::protocol::SideEffect::NotifyConductor {
+                    message: format!(
+                        "Round {} building — {}/{} converged.",
+                        round, converged, total
+                    ),
+                }],
+            );
+        }
         return (ConsensusOutcome::NoChange, vec![]);
     }
 
+    // FINAL_CALL protocol (D6, Round 53 audit): TS issues final_call, waits
+    // 5s for dissent, then resolves. Rust must replicate — agents lose the
+    // dissent right otherwise (functional divergence, not just notifications).
+    let round_events: Vec<&ConsensusEvent> = events
+        .iter()
+        .filter(|e| event_round(e) == Some(round))
+        .collect();
+    let final_call_ts = round_events.iter().find_map(|e| match e {
+        ConsensusEvent::FinalCall { ts, .. } => Some(*ts),
+        _ => None,
+    });
+
     // All agents have voted — determine outcome
     if converged >= total {
+        // Gap 8: FINAL_CALL 5s dissent window.
+        // TS flow: all converged + no final_call → issue final_call + wait.
+        //          final_call + <5s → dissent window open (return).
+        //          final_call + ≥5s + no dissent → converged.
+        //          final_call + ≥5s + dissent → voided → needs_discussion.
+        if final_call_ts.is_none() {
+            // First time all converged — issue FINAL_CALL, nudge non-voters,
+            // and WAIT (dissent window). Consensus not declared yet.
+            let round_num = round;
+            let non_voters: Vec<AgentName> = active_agents
+                .iter()
+                .filter(|a| !votes.iter().any(|v| &v.agent == *a && v.vote == VoteType::Converged))
+                .cloned()
+                .collect();
+            let mut effects: Vec<crate::protocol::SideEffect> = vec![
+                crate::protocol::SideEffect::AppendConsensusEvent(
+                    ConsensusEvent::FinalCall {
+                        round: round_num,
+                        ts: now,
+                    },
+                ),
+                crate::protocol::SideEffect::NotifyConductor {
+                    message: format!(
+                        "FINAL_CALL issued for round {}.",
+                        round_num
+                    ),
+                },
+            ];
+            for agent in non_voters {
+                effects.push(crate::protocol::SideEffect::WriteInbox {
+                    agent: agent.to_string(),
+                    message: format!(
+                        "FINAL_CALL: Consensus is building ({}/{}) in round {}. If you have a dissenting view, use the team_vote tool with needs_discussion immediately. No action needed if you agree.",
+                        converged, total, round_num
+                    ),
+                });
+            }
+            return (ConsensusOutcome::NoChange, effects);
+        }
+
+        // FinalCall exists — check the activity window
+        // Round 110 fix (Beta 129/131): the 5s window measures INACTIVITY,
+        // not absolute time from final_call issuance. Each arriving vote
+        // re-arms the window — consensus declares only after 5s with NO new
+        // votes. This replaces the blind fixed timer that closed while
+        // agents were still composing votes (the conductor's "final call
+        // times out even when agents are still responding").
+        let last_vote_ts = round_events.iter().filter_map(|e| match e {
+            ConsensusEvent::Vote { ts, .. } => Some(*ts),
+            _ => None,
+        }).max().unwrap_or(final_call_ts.unwrap());
+        if now.saturating_sub(last_vote_ts) < 5000 {
+            return (ConsensusOutcome::NoChange, vec![]);
+        }
+
+        // 5s passed — re-read votes for late dissent
+        let votes_after_wait = round_votes(events, round, active_agents);
+        let has_dissent = votes_after_wait
+            .iter()
+            .any(|v| v.vote == VoteType::NeedsDiscussion);
+        if has_dissent {
+            // Consensus voided — needs_discussion
+            let round_num = round;
+            let voters: Vec<AgentName> = votes_after_wait.iter().map(|v| v.agent.clone()).collect();
+            let dissenters: Vec<String> = votes_after_wait
+                .iter()
+                .filter(|v| v.vote == VoteType::NeedsDiscussion)
+                .map(|v| v.agent.to_string())
+                .collect();
+            return (
+                ConsensusOutcome::NeedsDiscussion { round: round_num },
+                vec![
+                    crate::protocol::SideEffect::AppendConsensusEvent(
+                        ConsensusEvent::ConsensusReached {
+                            round: round_num,
+                            outcome: ConsensusOutcomeTag::NeedsDiscussion,
+                            voters,
+                            ts: now,
+                        },
+                    ),
+                    crate::protocol::SideEffect::NotifyConductor {
+                        message: format!(
+                            "Round {} voided — NEEDS_DISCUSSION after FINAL_CALL. New round starting.",
+                            round_num
+                        ),
+                    },
+                    crate::protocol::SideEffect::UpdateWhiteboardStatus(
+                        format!(
+                            "Needs discussion (round {}) — resuming discussion",
+                            round_num
+                        ),
+                    ),
+                    crate::protocol::SideEffect::WriteInbox {
+                        agent: "*all*".to_string(),
+                        message: format!(
+                            "Round {} needs discussion. Dissenting vote(s): {}. Start round {} for fresh discussion.",
+                            round_num,
+                            dissenters.join(", "),
+                            round_num + 1
+                        ),
+                    },
+                    // Gap 7: SetTeamState — state.jsonl must record the outcome
+                    crate::protocol::SideEffect::SetTeamState {
+                        new_state: "active".to_string(),
+                    },
+                ],
+            );
+        }
+
+        // FINAL_CALL passed with no dissent — Converged
         let round_num = round;
-        let voters: Vec<String> = votes.iter().map(|v| v.agent.clone()).collect();
+        let voters: Vec<AgentName> = votes_after_wait.iter().map(|v| v.agent.clone()).collect();
         (
             ConsensusOutcome::Converged { round: round_num },
-            vec![crate::protocol::SideEffect::AppendConsensusEvent(
-                ConsensusEvent::ConsensusReached {
-                    round: round_num,
-                    outcome: ConsensusOutcomeTag::Converged,
-                    voters,
-                    ts: now_ms(),
+            vec![
+                crate::protocol::SideEffect::AppendConsensusEvent(
+                    ConsensusEvent::ConsensusReached {
+                        round: round_num,
+                        outcome: ConsensusOutcomeTag::Converged,
+                        voters,
+                        ts: now,
+                    },
+                ),
+                // Round 46/53: notification side effects — designed but never
+                // emitted. TS displays these via the socket channel.
+                crate::protocol::SideEffect::NotifyConductor {
+                    message: format!(
+                        "Consensus reached in round {}!",
+                        round_num
+                    ),
                 },
-            )],
+                crate::protocol::SideEffect::UpdateWhiteboardStatus(
+                    format!(
+                        "Consensus reached (round {}) — waiting for summary...",
+                        round_num
+                    ),
+                ),
+                // Gap 7: SetTeamState — move the FSM to converged
+                crate::protocol::SideEffect::SetTeamState {
+                    new_state: "converged".to_string(),
+                },
+                // Gap 6: summary-nudge WriteInbox — resolved in main.rs
+                // (needs config.json agent order). Emit a marker here; the
+                // vote handler emits the concrete initiator/others messages.
+                crate::protocol::SideEffect::WriteInbox {
+                    agent: "*converged*".to_string(),
+                    message: format!(
+                        "Consensus reached in round {}!",
+                        round_num
+                    ),
+                },
+            ],
         )
     } else {
         let round_num = round;
-        let voters: Vec<String> = votes.iter().map(|v| v.agent.clone()).collect();
+        let voters: Vec<AgentName> = votes.iter().map(|v| v.agent.clone()).collect();
+        let dissenters: Vec<String> = votes
+            .iter()
+            .filter(|v| v.vote == VoteType::NeedsDiscussion)
+            .map(|v| v.agent.to_string())
+            .collect();
         (
             ConsensusOutcome::NeedsDiscussion { round: round_num },
-            vec![crate::protocol::SideEffect::AppendConsensusEvent(
-                ConsensusEvent::ConsensusReached {
-                    round: round_num,
-                    outcome: ConsensusOutcomeTag::NeedsDiscussion,
-                    voters,
-                    ts: now_ms(),
+            vec![
+                crate::protocol::SideEffect::AppendConsensusEvent(
+                    ConsensusEvent::ConsensusReached {
+                        round: round_num,
+                        outcome: ConsensusOutcomeTag::NeedsDiscussion,
+                        voters,
+                        ts: now,
+                    },
+                ),
+                // Round 46/53: notify conductor + write inboxes to all agents.
+                crate::protocol::SideEffect::NotifyConductor {
+                    message: format!(
+                        "Round {} needs discussion — dissenting vote(s): {}",
+                        round_num,
+                        dissenters.join(", ")
+                    ),
                 },
-            )],
+                crate::protocol::SideEffect::UpdateWhiteboardStatus(
+                    format!(
+                        "Needs discussion (round {}) — resuming discussion",
+                        round_num
+                    ),
+                ),
+                crate::protocol::SideEffect::WriteInbox {
+                    agent: "*all*".to_string(),
+                    message: format!(
+                        "Round {} needs discussion. Dissenting vote(s): {}. Start round {} for fresh discussion.",
+                        round_num,
+                        dissenters.join(", "),
+                        round_num + 1
+                    ),
+                },
+                // Gap 7: SetTeamState — return to active for fresh discussion
+                crate::protocol::SideEffect::SetTeamState {
+                    new_state: "active".to_string(),
+                },
+            ],
         )
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]
@@ -180,14 +378,14 @@ mod tests {
     use super::*;
     use crate::SideEffect;
 
-    fn make_agents(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|s| s.to_string()).collect()
+    fn make_agents(names: &[&str]) -> HashSet<AgentName> {
+        names.iter().map(|s| AgentName::from(*s)).collect()
     }
 
     fn vote(round: u32, agent: &str, vote: VoteType, ts: u64) -> ConsensusEvent {
         ConsensusEvent::Vote {
             round,
-            agent: agent.to_string(),
+            agent: AgentName::from(agent),
             vote,
             reason: None,
             ts,
@@ -206,7 +404,20 @@ mod tests {
             vote(1, "Alpha", VoteType::Converged, 2000),
             vote(1, "Beta", VoteType::Converged, 3000),
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        // Phase 1: all converged, no final_call → issue FINAL_CALL, wait
+        let (outcome, effects) = check_consensus(&events, &agents, 4000);
+        assert_eq!(outcome, ConsensusOutcome::NoChange);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            crate::protocol::SideEffect::AppendConsensusEvent(
+                ConsensusEvent::FinalCall { .. }
+            )
+        )), "FINAL_CALL must be issued before consensus");
+
+        // Phase 2: 5s window passed → Converged
+        let mut with_final_call = events.clone();
+        with_final_call.push(ConsensusEvent::FinalCall { round: 1, ts: 4000 });
+        let (outcome, _) = check_consensus(&with_final_call, &agents, 4000 + 5001);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
     }
 
@@ -219,7 +430,7 @@ mod tests {
             vote(1, "Beta", VoteType::NeedsDiscussion, 3000),
             vote(1, "Gamma", VoteType::Converged, 4000),
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        let (outcome, _) = check_consensus(&events, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::NeedsDiscussion { round: 1 });
     }
 
@@ -230,7 +441,7 @@ mod tests {
             round_start(1, 1000),
             vote(1, "Alpha", VoteType::Converged, 2000),
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        let (outcome, _) = check_consensus(&events, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::NoChange);
     }
 
@@ -241,7 +452,7 @@ mod tests {
             round_start(1, 1000),
             vote(1, "Alpha", VoteType::NeedsDiscussion, 2000),
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        let (outcome, _) = check_consensus(&events, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::NoChange);
     }
 
@@ -260,7 +471,7 @@ mod tests {
                 ts: 4000,
             },
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        let (outcome, _) = check_consensus(&events, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::NoChange);
     }
 
@@ -286,7 +497,19 @@ mod tests {
             vote(1, "Beta", VoteType::Converged, 3000),
             vote(1, "Alpha", VoteType::Converged, 4000),
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        // Phase 1: all converged → FINAL_CALL issued
+        let (outcome, effects) = check_consensus(&events, &agents, 5000);
+        assert_eq!(outcome, ConsensusOutcome::NoChange);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            crate::protocol::SideEffect::AppendConsensusEvent(
+                ConsensusEvent::FinalCall { .. }
+            )
+        )));
+        // Phase 2: 5s passed → Converged
+        let mut with_final_call = events.clone();
+        with_final_call.push(ConsensusEvent::FinalCall { round: 1, ts: 5000 });
+        let (outcome, _) = check_consensus(&with_final_call, &agents, 5000 + 5001);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
     }
 
@@ -313,7 +536,19 @@ mod tests {
             round_start(1, 1000),
             vote(1, "Alpha", VoteType::Converged, 2000),
         ];
-        let (outcome, _) = check_consensus(&events, &agents);
+        // Phase 1: issue FINAL_CALL
+        let (outcome, effects) = check_consensus(&events, &agents, 3000);
+        assert_eq!(outcome, ConsensusOutcome::NoChange);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            crate::protocol::SideEffect::AppendConsensusEvent(
+                ConsensusEvent::FinalCall { .. }
+            )
+        )));
+        // Phase 2: 5s window passed → Converged
+        let mut with_final_call = events.clone();
+        with_final_call.push(ConsensusEvent::FinalCall { round: 1, ts: 3000 });
+        let (outcome, _) = check_consensus(&with_final_call, &agents, 3000 + 5001);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
     }
 
@@ -321,7 +556,7 @@ mod tests {
     fn empty_agent_set() {
         let agents = make_agents(&[]);
         let events = vec![round_start(1, 1000)];
-        let (outcome, _) = check_consensus(&events, &agents);
+        let (outcome, _) = check_consensus(&events, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::NoChange);
     }
 
@@ -342,7 +577,7 @@ mod tests {
             vote(2, "Alpha", VoteType::Converged, 6000),
         ];
         assert_eq!(current_round(&events), 2);
-        let (outcome, _) = check_consensus(&events, &agents);
+        let (outcome, _) = check_consensus(&events, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::NoChange);
     }
 
@@ -368,7 +603,7 @@ mod tests {
         let mut handles = vec![];
         for agent in ["Alpha", "Beta", "Gamma"] {
             let store = Arc::clone(&store);
-            let agent = agent.to_string();
+            let agent = AgentName::from(agent);
             handles.push(std::thread::spawn(move || {
                 store.push(ConsensusEvent::Vote {
                     round: 1,
@@ -401,11 +636,28 @@ mod tests {
         store.push(vote(1, "Beta", VoteType::Converged, 3000));
         store.flush().unwrap();
 
-        // Check consensus on in-memory events
+        // Phase 1: all converged → FINAL_CALL issued (NoChange)
         let events = store.all_events();
-        let agents: HashSet<String> =
-            ["Alpha".into(), "Beta".into()].into();
-        let (outcome, effects) = check_consensus(&events, &agents);
+        let agents: HashSet<AgentName> =
+            [AgentName::from("Alpha"), AgentName::from("Beta")].into();
+        let (outcome, effects) = check_consensus(&events, &agents, 4000);
+        assert_eq!(outcome, ConsensusOutcome::NoChange);
+        // Apply the FinalCall side effect
+        let mut final_call_ts = 0u64;
+        for effect in &effects {
+            if let SideEffect::AppendConsensusEvent(event) = effect {
+                if let ConsensusEvent::FinalCall { ts, .. } = event {
+                    final_call_ts = *ts;
+                }
+                store.push(event.clone());
+            }
+        }
+        store.flush().unwrap();
+        assert!(final_call_ts > 0, "FINAL_CALL must be issued");
+
+        // Phase 2: 5s window passed → Converged, write ConsensusReached
+        let events = store.all_events();
+        let (outcome, effects) = check_consensus(&events, &agents, final_call_ts + 5001);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
 
         // Apply side effect — write ConsensusReached
@@ -422,9 +674,10 @@ mod tests {
         )
         .unwrap();
         let all = store2.all_events();
-        assert_eq!(all.len(), 4);
+        // round_start + 2 votes + final_call + consensus_reached = 5
+        assert_eq!(all.len(), 5);
         assert!(matches!(
-            all[3],
+            all[4],
             ConsensusEvent::ConsensusReached {
                 outcome: ConsensusOutcomeTag::Converged,
                 ..
