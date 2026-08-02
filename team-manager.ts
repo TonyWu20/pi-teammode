@@ -762,6 +762,7 @@ const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
   forming: ["active", "stopped", "forming"],
   active: [
     "converged",
+    "awaiting_ack",
     "waiting_for_user",
     "executing",
     "stopped",
