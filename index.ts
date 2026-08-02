@@ -135,7 +135,16 @@ function setupAgent(
           if (p) {
             clearTimeout(p.timeout);
             if (p.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
-            p.resolve(msg);
+            // Round 155/156 (conductor 697/709): the false-success bug. The
+            // server's {ok:false} responses were resolved as success — every
+            // tool reported victory while the server recorded nothing. Reject
+            // on ok:false so tools surface the server's truth (one-tool,
+            // one-usage, end-to-end).
+            if (msg && msg.ok === false) {
+              p.reject(new Error(msg.message || msg.code || "server error"));
+            } else {
+              p.resolve(msg);
+            }
           }
         }
       }
@@ -474,6 +483,41 @@ function setupAgent(
       } catch (e: any) {
         return {
           content: [{ type: "text", text: `Vote failed: ${e.message}. Retry.` }],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "team_ack_final_call",
+    label: "Ack Final Call",
+    description:
+      "Acknowledge the FINAL_CALL for the current round. Reply 'ok' to confirm consensus, or 'needs_discussion' to dissent (voids the round and reopens discussion). Consensus claims only when ALL agents ack ok.",
+    promptSnippet: "team_ack_final_call(ack: 'ok'|'needs_discussion', comment?: string) — Reply to the FINAL_CALL (REQUIRED).",
+    parameters: Type.Object({
+      ack: Type.Union([
+        Type.Literal("ok"),
+        Type.Literal("needs_discussion"),
+      ]),
+      comment: Type.Optional(Type.String({ description: "Optional comment" })),
+    }),
+    async execute(_id, params, signal) {
+      try {
+        await socketRequest({
+          op: "final_call_ack",
+          agent: agentName,
+          ack: params.ack,
+          comment: params.comment || "",
+        }, signal);
+        return {
+          content: [{ type: "text", text: `FINAL_CALL acknowledged: ${params.ack}` }],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [{ type: "text", text: `Ack failed: ${e.message}. Retry.` }],
           details: {},
           isError: true,
         };
@@ -859,7 +903,7 @@ function setupAgent(
   const TEAM_TOOL_NAMES = new Set([
     "write_inbox", "broadcast_message", "team_whiteboard_write",
     "team_topic_write", "team_vote", "team_silent",
-    "team_summary_write", "team_summary_verify",
+    "team_summary_write", "team_summary_verify", "team_ack_final_call",
   ]);
 
   pi.on("agent_settled", async (_event, ctx) => {

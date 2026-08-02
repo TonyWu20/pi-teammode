@@ -97,6 +97,21 @@ pub enum ClientMessage {
         reason: Option<String>,
     },
 
+    /// Round 151 (conductor 674): explicit FINAL_CALL acknowledgment.
+    /// Agent replies ok (confirm) or needs_discussion (dissent). Consensus
+    /// claims only when ALL agents acked ok.
+    #[serde(rename = "final_call_ack")]
+    FinalCallAck {
+        agent: AgentName,
+        ack: String,
+        /// TS tool sends `comment` (index.ts:503) — without this field,
+        /// deny_unknown_fields rejects every ack with PARSE_ERROR (the
+        /// Round 155 false-success bug: tool said ok, server recorded
+        /// nothing). Match the payload; the event drops it.
+        #[serde(default)]
+        comment: Option<String>,
+    },
+
     #[serde(rename = "summary_verify")]
     SummaryVerify {
         agent: AgentName,
@@ -207,6 +222,19 @@ pub enum ConsensusEvent {
     /// Legacy event type written by TS fallback. Tolerated, not produced by Rust.
     #[serde(rename = "final_call")]
     FinalCall { round: u32, ts: u64 },
+    /// Round 151 (conductor 674): explicit FINAL_CALL acknowledgment. Each
+    /// agent replies ok (confirm) or needs_discussion (dissent) to the
+    /// FINAL_CALL. Consensus claims only when ALL agents acked ok. The ack
+    /// is a FIRST-CLASS event (the RoundVoided lesson: event taxonomy IS
+    /// the semantic) — distinct from a re-vote.
+    #[serde(rename = "final_call_ack")]
+    FinalCallAck {
+        round: u32,
+        agent: AgentName,
+        /// "ok" = confirm; "needs_discussion" = dissent (voids the round).
+        ack: String,
+        ts: u64,
+    },
     /// Round 128 (conductor 567, Read C): guidance-void marker. Appended
     /// when new conductor guidance voids an in-flight round. NOT a
     /// ConsensusReached — the round counter holds (re-vote in the SAME
