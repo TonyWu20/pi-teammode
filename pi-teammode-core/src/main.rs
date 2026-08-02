@@ -996,6 +996,52 @@ fn dispatch(
             ServerResponse::ok()
         }
 
+        ClientMessage::FinalCallAck { agent, ack, comment: _ } => {
+            // Round 151 (conductor 674): explicit FINAL_CALL acknowledgment.
+            // Round 155 (conductor 682/697): the ack op is only valid in the
+            // AwaitingAck state — routed through the typed machine
+            // (one-tool-one-usage). Record the ack event and re-run the
+            // consensus check — which claims consensus only when ALL agents
+            // acked ok (or voids on any needs_discussion ack).
+            let session = current_session(state);
+            if !matches!(session, AnySession::AwaitingAck(_)) {
+                return ServerResponse::error(
+                    "ACK_NOT_IN_PHASE",
+                    &format!(
+                        "FINAL_CALL ack rejected: session is in state '{}' — acks are only accepted while AWAITING_ACK.",
+                        session.current_state().name()
+                    ),
+                    true,
+                    Some("Wait until the FINAL_CALL is issued before acknowledging."),
+                );
+            }
+            let events = state.events.all_events();
+            let round = current_round(&events);
+            let configured = configured_agents(state);
+            if !configured.contains(&agent) {
+                return ServerResponse::error(
+                    "INVALID_VOTE",
+                    &format!("Agent '{}' not in the configured roster", agent),
+                    true,
+                    Some("Check your agent name matches config.json agents."),
+                );
+            }
+            let event = ConsensusEvent::FinalCallAck {
+                round,
+                agent: agent.clone(),
+                ack: ack.clone(),
+                ts: now_ms(),
+            };
+            state.events.push(event);
+            if let Err(e) = state.events.flush() {
+                state.log_team_error(&e, Some(&agent), Some("final_call_ack_flush"));
+                return ServerResponse::error(e.code(), &e.to_string(), e.recoverable(), e.suggestion());
+            }
+            let active_agents = configured_agents(state);
+            run_consensus_check(state, &active_agents);
+            ServerResponse::ok()
+        }
+
         ClientMessage::SummaryVerify {
             agent,
             action,

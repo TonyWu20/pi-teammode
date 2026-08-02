@@ -118,13 +118,30 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     assert!(resp["ok"].as_bool().unwrap(), "Gamma subscribe");
 
     // Phase 2: Round 1 — all converge. FINAL_CALL issued first; consensus
-    // declared after the 5s dissent window (D6 protocol). Wait for the
-    // delayed re-check to fire.
+    // declared only after ALL agents explicitly ack ok (Round 151, conductor
+    // 674). Send the acks, then wait for consensus.
     session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
     session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
     session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"converged"}"#);
 
-    // Wait for consensus_reached (re-check fires ~5.5s after FINAL_CALL)
+    // Wait for the FINAL_CALL event to land, then ack ok from all three.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.contains("final_call") && content.contains("\"round\":1") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(content.contains("final_call"), "FINAL_CALL must be issued");
+
+    // Explicit ACKs (Round 151): consensus claims only when ALL ack ok.
+    session.send(&mut alpha, r#"{"op":"final_call_ack","agent":"Alpha","ack":"ok"}"#);
+    session.send(&mut beta, r#"{"op":"final_call_ack","agent":"Beta","ack":"ok"}"#);
+    session.send(&mut gamma, r#"{"op":"final_call_ack","agent":"Gamma","ack":"ok"}"#);
+
+    // Wait for consensus_reached (after all acks)
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut content = String::new();
     while std::time::Instant::now() < deadline {
@@ -134,7 +151,7 @@ fn session_multi_round_converge_dissent_and_vote_change() {
         }
         thread::sleep(Duration::from_millis(200));
     }
-    assert!(content.contains("consensus_reached"), "Round 1 must reach consensus (after FINAL_CALL window)");
+    assert!(content.contains("consensus_reached"), "Round 1 must reach consensus (after all acks)");
     assert!(content.contains("\"round\":1"), "Round 1 consensus event");
 
     // Phase 3: Health check
@@ -186,7 +203,20 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
     session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
 
-    // Round 3 all converge → FINAL_CALL → 5s window → consensus. Wait.
+    // Round 3 all converge → FINAL_CALL → all agents must ACK ok (Round
+    // 151) → consensus. Send acks, then wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.matches("final_call").count() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    session.send(&mut alpha, r#"{"op":"final_call_ack","agent":"Alpha","ack":"ok"}"#);
+    session.send(&mut beta, r#"{"op":"final_call_ack","agent":"Beta","ack":"ok"}"#);
+    session.send(&mut gamma, r#"{"op":"final_call_ack","agent":"Gamma","ack":"ok"}"#);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut content = String::new();
     while std::time::Instant::now() < deadline {

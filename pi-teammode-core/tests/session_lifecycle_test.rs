@@ -223,7 +223,12 @@ fn consensus_appends_state_transition_to_state_jsonl() {
         let resp = session.send(s, &format!(r#"{{"op":"vote","agent":"{}","vote":"converged"}}"#, name));
         assert!(resp["ok"].as_bool().unwrap());
     }
-    // FINAL_CALL → 5s inactivity → Converged. The Converged side effects
+    // Round 151: explicit ACKs required — consensus claims only when all ack ok.
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    // All acked → Converged. The Converged side effects
     // include SetTeamState converged — assert the durable append.
     let deadline = std::time::Instant::now() + Duration::from_secs(9);
     let mut state = String::new();
@@ -271,11 +276,15 @@ fn late_vote_extends_final_call_window() {
     );
 
     // Now Gamma changes to needs_discussion 2s INTO the window — a late
-    // dissent. The activity-aware window must SEE it: consensus must be
-    // voided, not declared converged.
+    // dissent. With the explicit-ack protocol (Round 151), the dissent is
+    // expressed via team_ack_final_call (the ack op), NOT team_vote. The
+    // ack must void the consensus, not declare it converged.
     thread::sleep(Duration::from_millis(2000));
-    let resp = session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"needs_discussion"}"#);
-    assert!(resp["ok"].as_bool().unwrap(), "Late vote accepted (window re-arms)");
+    let resp = session.send(
+        &mut gamma,
+        r#"{"op":"final_call_ack","agent":"Gamma","ack":"needs_discussion"}"#,
+    );
+    assert!(resp["ok"].as_bool().unwrap(), "Late dissent ack accepted (voids consensus)");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(9);
     let mut content = String::new();
@@ -307,6 +316,11 @@ fn vote_rejected_after_consensus_until_active() {
     }
     for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
         let resp = session.send(s, &format!(r#"{{"op":"vote","agent":"{}","vote":"converged"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    // Round 151: explicit ACKs required to claim consensus.
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
         assert!(resp["ok"].as_bool().unwrap());
     }
     // Wait for consensus + the durable converged transition.
@@ -530,6 +544,12 @@ fn guidance_voids_pending_consensus_once() {
     }
     for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
         let resp = session.send(s, &format!(r#"{{"op":"vote","agent":"{}","vote":"converged"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    // Round 151: acks required before the would-be Converged is reached —
+    // the guidance-void intercepts the Converged outcome.
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
         assert!(resp["ok"].as_bool().unwrap());
     }
 

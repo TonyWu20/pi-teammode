@@ -21,6 +21,12 @@ pub enum SessionState {
     Forming,
     Active,
     Converged,
+    /// Round 155 (conductor 682/697): the explicit-ack phase. The session
+    /// enters this state when the FINAL_CALL is issued and leaves when all
+    /// agents acked ok (→ Converged) or any dissented (→ Active, void).
+    /// The ack op is only valid in this state — the machine enforces
+    /// one-tool-one-usage.
+    AwaitingAck,
     WaitingForUser,
     Summarizing,
     Verifying,
@@ -37,6 +43,7 @@ impl SessionState {
             "forming" => SessionState::Forming,
             "active" => SessionState::Active,
             "converged" => SessionState::Converged,
+            "awaiting_ack" => SessionState::AwaitingAck,
             "waiting_for_user" => SessionState::WaitingForUser,
             "summarizing" => SessionState::Summarizing,
             "verifying" => SessionState::Verifying,
@@ -53,6 +60,7 @@ impl SessionState {
             SessionState::Forming => "forming",
             SessionState::Active => "active",
             SessionState::Converged => "converged",
+            SessionState::AwaitingAck => "awaiting_ack",
             SessionState::WaitingForUser => "waiting_for_user",
             SessionState::Summarizing => "summarizing",
             SessionState::Verifying => "verifying",
@@ -89,12 +97,16 @@ pub fn valid_transitions(state: SessionState) -> &'static [SessionState] {
         SessionState::Active => &[
             SessionState::Converged, SessionState::WaitingForUser,
             SessionState::Executing, SessionState::Stopped,
-            SessionState::Verifying, SessionState::Active,
+            SessionState::Verifying, SessionState::AwaitingAck, SessionState::Active,
         ],
         SessionState::Converged => &[
-            SessionState::Summarizing, SessionState::Verifying,
+            SessionState::AwaitingAck, SessionState::Summarizing, SessionState::Verifying,
             SessionState::Active, SessionState::Stopped,
             SessionState::Converged,
+        ],
+        SessionState::AwaitingAck => &[
+            SessionState::Converged, SessionState::Active,
+            SessionState::Stopped, SessionState::AwaitingAck,
         ],
         SessionState::WaitingForUser => &[
             SessionState::Active, SessionState::Stopped,
@@ -201,6 +213,9 @@ impl SessionStateTag for ActiveTag {
 impl SessionStateTag for ConvergedTag {
     fn state_name() -> SessionState { SessionState::Converged }
 }
+impl SessionStateTag for AwaitingAckTag {
+    fn state_name() -> SessionState { SessionState::AwaitingAck }
+}
 impl SessionStateTag for WaitingForUserTag {
     fn state_name() -> SessionState { SessionState::WaitingForUser }
 }
@@ -241,6 +256,7 @@ macro_rules! define_state {
 define_state!(FormingTag);
 define_state!(ActiveTag);
 define_state!(ConvergedTag);
+define_state!(AwaitingAckTag);
 define_state!(WaitingForUserTag);
 define_state!(SummarizingTag);
 define_state!(VerifyingTag);
@@ -418,6 +434,13 @@ impl TypedSession<ConvergedTag> {
         self.with_transition(SessionState::Summarizing, "summary_started", TypedSession::new)
     }
 
+    /// Round 155 (conductor 682/697): Converged → AwaitingAck — the
+    /// FINAL_CALL issued. The ack phase is a distinct state: the ack op is
+    /// only valid there (one-tool-one-usage enforced by the machine).
+    pub fn issue_final_call(self) -> TypedSession<AwaitingAckTag> {
+        self.with_transition(SessionState::AwaitingAck, "final_call_issued", TypedSession::new)
+    }
+
     /// Converged → Active: return to active without summarizing.
     pub fn return_to_active(self) -> TypedSession<ActiveTag> {
         self.with_transition(SessionState::Active, "return_to_active", TypedSession::new)
@@ -440,6 +463,20 @@ impl TypedSession<SummarizingTag> {
     /// Summarizing → Active: abandon summary, return to active.
     pub fn return_to_active(self) -> TypedSession<ActiveTag> {
         self.with_transition(SessionState::Active, "return_to_active", TypedSession::new)
+    }
+}
+
+impl TypedSession<AwaitingAckTag> {
+    /// Round 155 (conductor 682/697): AwaitingAck → Converged — ALL agents
+    /// acked ok. Consensus declared; the summary phase may start.
+    pub fn all_acked_ok(self) -> TypedSession<ConvergedTag> {
+        self.with_transition(SessionState::Converged, "all_acked_ok", TypedSession::new)
+    }
+
+    /// Round 155: AwaitingAck → Active — a needs_discussion ack voided the
+    /// round (RoundVoided-style reopen).
+    pub fn ack_dissented(self) -> TypedSession<ActiveTag> {
+        self.with_transition(SessionState::Active, "ack_dissented", TypedSession::new)
     }
 }
 
@@ -487,6 +524,7 @@ pub enum AnySession {
     Forming(TypedSession<FormingTag>),
     Active(TypedSession<ActiveTag>),
     Converged(TypedSession<ConvergedTag>),
+    AwaitingAck(TypedSession<AwaitingAckTag>),
     WaitingForUser(TypedSession<WaitingForUserTag>),
     Summarizing(TypedSession<SummarizingTag>),
     Verifying(TypedSession<VerifyingTag>),
@@ -502,6 +540,7 @@ impl AnySession {
             SessionState::Forming => AnySession::Forming(TypedSession::new(events)),
             SessionState::Active => AnySession::Active(TypedSession::new(events)),
             SessionState::Converged => AnySession::Converged(TypedSession::new(events)),
+            SessionState::AwaitingAck => AnySession::AwaitingAck(TypedSession::new(events)),
             SessionState::WaitingForUser => AnySession::WaitingForUser(TypedSession::new(events)),
             SessionState::Summarizing => AnySession::Summarizing(TypedSession::new(events)),
             SessionState::Verifying => AnySession::Verifying(TypedSession::new(events)),
@@ -517,6 +556,7 @@ impl AnySession {
             AnySession::Forming(_) => SessionState::Forming,
             AnySession::Active(_) => SessionState::Active,
             AnySession::Converged(_) => SessionState::Converged,
+            AnySession::AwaitingAck(_) => SessionState::AwaitingAck,
             AnySession::WaitingForUser(_) => SessionState::WaitingForUser,
             AnySession::Summarizing(_) => SessionState::Summarizing,
             AnySession::Verifying(_) => SessionState::Verifying,
@@ -806,6 +846,7 @@ mod tests {
     fn all_states() -> Vec<SessionState> {
         vec![
             SessionState::Forming, SessionState::Active, SessionState::Converged,
+            SessionState::AwaitingAck,
             SessionState::WaitingForUser, SessionState::Summarizing,
             SessionState::Verifying, SessionState::Executing,
             SessionState::Complete, SessionState::Stopped,
@@ -816,8 +857,9 @@ mod tests {
         use SessionState::*;
         let mut m = std::collections::HashMap::new();
         m.insert(Forming, vec![Active, Stopped, Forming]);
-        m.insert(Active, vec![Converged, WaitingForUser, Executing, Stopped, Verifying, Active]);
-        m.insert(Converged, vec![Summarizing, Verifying, Active, Stopped, Converged]);
+        m.insert(Active, vec![Converged, WaitingForUser, Executing, Stopped, Verifying, AwaitingAck, Active]);
+        m.insert(Converged, vec![AwaitingAck, Summarizing, Verifying, Active, Stopped, Converged]);
+        m.insert(AwaitingAck, vec![Converged, Active, Stopped, AwaitingAck]);
         m.insert(WaitingForUser, vec![Active, Stopped, Executing, WaitingForUser]);
         m.insert(Summarizing, vec![Verifying, Active, Stopped, Summarizing]);
         m.insert(Verifying, vec![Complete, Active, Executing, Stopped, WaitingForUser, Verifying]);
@@ -843,7 +885,7 @@ mod tests {
             );
             total += actual.len();
         }
-        assert_eq!(total, 37, "Expected 37 arcs total, got {}", total);
+        assert_eq!(total, 43, "Expected 43 arcs total, got {}", total);
     }
 
     // ── Typed-Session Tests ───────────────────────────────

@@ -55,6 +55,7 @@ fn event_round(event: &ConsensusEvent) -> Option<u32> {
         ConsensusEvent::Vote { round, .. } => Some(*round),
         ConsensusEvent::ConsensusReached { round, .. } => Some(*round),
         ConsensusEvent::FinalCall { round, .. } => Some(*round),
+        ConsensusEvent::FinalCallAck { round, .. } => Some(*round),
         // Round 128 (Read C): RoundVoided MUST return Some(round) — the
         // voided round number stays visible to current_round's max_round so
         // the counter holds at the voided round (re-vote in the SAME round).
@@ -175,14 +176,11 @@ pub fn check_consensus(
         //          final_call + ≥5s + no dissent → converged.
         //          final_call + ≥5s + dissent → voided → needs_discussion.
         if final_call_ts.is_none() {
-            // First time all converged — issue FINAL_CALL, nudge non-voters,
-            // and WAIT (dissent window). Consensus not declared yet.
+            // First time all converged — issue FINAL_CALL, nudge ALL agents
+            // (Round 151, C3: every agent must know to reply — the ack is
+            // REQUIRED, not optional), and WAIT for explicit acks.
+            // Consensus is NOT declared until every agent acked ok.
             let round_num = round;
-            let non_voters: Vec<AgentName> = active_agents
-                .iter()
-                .filter(|a| !votes.iter().any(|v| &v.agent == *a && v.vote == VoteType::Converged))
-                .cloned()
-                .collect();
             let mut effects: Vec<crate::protocol::SideEffect> = vec![
                 crate::protocol::SideEffect::AppendConsensusEvent(
                     ConsensusEvent::FinalCall {
@@ -196,48 +194,64 @@ pub fn check_consensus(
                         round_num
                     ),
                 },
+                // 648 observability: the dissent-wait phase shows in the
+                // status bar while acks are pending.
+                crate::protocol::SideEffect::UpdateWhiteboardStatus(format!(
+                    "Final call — round {} — awaiting acknowledgments",
+                    round_num
+                )),
+                // Round 155 (conductor 682/697): the ack phase is a DISTINCT
+                // state — Converged → AwaitingAck. The ack op is only valid
+                // there (one-tool-one-usage enforced by the machine).
+                crate::protocol::SideEffect::SetTeamState {
+                    new_state: "awaiting_ack".to_string(),
+                },
             ];
-            for agent in non_voters {
+            // Nudge ALL configured agents (C3): reply REQUIRED.
+            for agent in active_agents {
                 effects.push(crate::protocol::SideEffect::WriteInbox {
                     agent: agent.to_string(),
                     message: format!(
-                        "FINAL_CALL: Consensus is building ({}/{}) in round {}. If you have a dissenting view, use the team_vote tool with needs_discussion immediately. No action needed if you agree.",
-                        converged, total, round_num
+                        "FINAL_CALL round {}: reply REQUIRED. Use team_ack_final_call with ack: ok to confirm, or ack: needs_discussion to dissent.",
+                        round_num
                     ),
                 });
             }
             return (ConsensusOutcome::NoChange, effects);
         }
 
-        // FinalCall exists — check the activity window
-        // Round 110 fix (Beta 129/131): the 5s window measures INACTIVITY,
-        // not absolute time from final_call issuance. Each arriving vote
-        // re-arms the window — consensus declares only after 5s with NO new
-        // votes. This replaces the blind fixed timer that closed while
-        // agents were still composing votes (the conductor's "final call
-        // times out even when agents are still responding").
-        let last_vote_ts = round_events.iter().filter_map(|e| match e {
-            ConsensusEvent::Vote { ts, .. } => Some(*ts),
-            _ => None,
-        }).max().unwrap_or(final_call_ts.unwrap());
-        if now.saturating_sub(last_vote_ts) < 5000 {
+        // FinalCall exists — wait for EXPLICIT ACKS (Round 151, conductor
+        // 674). No timers: the agent's own reply is the completion signal.
+        // Consensus claims when every configured agent acked ok.
+        // Two direct passes over the events — no intermediate tuple Vec:
+        //  1) the set of agents who acked
+        //  2) whether any ack is a dissent
+        let acked_agents: std::collections::HashSet<&AgentName> = round_events
+            .iter()
+            .filter_map(|e| match e {
+                ConsensusEvent::FinalCallAck { agent, .. } => Some(agent),
+                _ => None,
+            })
+            .collect();
+        let has_dissent_ack = round_events.iter().any(|e| match e {
+            ConsensusEvent::FinalCallAck { ack, .. } => {
+                ack.eq_ignore_ascii_case("needs_discussion")
+            }
+            _ => false,
+        });
+        let all_acked = active_agents.iter().all(|a| acked_agents.contains(a));
+
+        if !all_acked && !has_dissent_ack {
+            // Still waiting on acks — hold (no timer; the recheck poll
+            // re-runs this until acks arrive or a dissent voids).
             return (ConsensusOutcome::NoChange, vec![]);
         }
 
-        // 5s passed — re-read votes for late dissent
-        let votes_after_wait = round_votes(events, round, active_agents);
-        let has_dissent = votes_after_wait
-            .iter()
-            .any(|v| v.vote == VoteType::NeedsDiscussion);
-        if has_dissent {
-            // Consensus voided — needs_discussion
-            let round_num = round;
-            let voters: Vec<AgentName> = votes_after_wait.iter().map(|v| v.agent.clone()).collect();
-            let dissenters: Vec<String> = votes_after_wait
-                .iter()
-                .filter(|v| v.vote == VoteType::NeedsDiscussion)
-                .map(|v| v.agent.to_string())
-                .collect();
+        // All acked ok → Converged. Any needs_discussion ack → void.
+        let round_num = round;
+        let voters: Vec<AgentName> = active_agents.iter().cloned().collect();
+        if has_dissent_ack {
+            // Consensus voided — needs_discussion (RoundVoided-style reopen)
             return (
                 ConsensusOutcome::NeedsDiscussion { round: round_num },
                 vec![
@@ -251,7 +265,7 @@ pub fn check_consensus(
                     ),
                     crate::protocol::SideEffect::NotifyConductor {
                         message: format!(
-                            "Round {} voided — NEEDS_DISCUSSION after FINAL_CALL. New round starting.",
+                            "Round {} voided — an agent dissented on FINAL_CALL. Round restarts.",
                             round_num
                         ),
                     },
@@ -264,13 +278,11 @@ pub fn check_consensus(
                     crate::protocol::SideEffect::WriteInbox {
                         agent: "*all*".to_string(),
                         message: format!(
-                            "Round {} needs discussion. Dissenting vote(s): {}. Start round {} for fresh discussion.",
+                            "Round {} voided — dissent on FINAL_CALL. Start round {} for fresh discussion.",
                             round_num,
-                            dissenters.join(", "),
                             round_num + 1
                         ),
                     },
-                    // Gap 7: SetTeamState — state.jsonl must record the outcome
                     crate::protocol::SideEffect::SetTeamState {
                         new_state: "active".to_string(),
                     },
@@ -278,9 +290,7 @@ pub fn check_consensus(
             );
         }
 
-        // FINAL_CALL passed with no dissent — Converged
-        let round_num = round;
-        let voters: Vec<AgentName> = votes_after_wait.iter().map(|v| v.agent.clone()).collect();
+        // All acked ok — Converged.
         (
             ConsensusOutcome::Converged { round: round_num },
             vec![
@@ -292,8 +302,6 @@ pub fn check_consensus(
                         ts: now,
                     },
                 ),
-                // Round 46/53: notification side effects — designed but never
-                // emitted. TS displays these via the socket channel.
                 crate::protocol::SideEffect::NotifyConductor {
                     message: format!(
                         "Consensus reached in round {}!",
@@ -306,13 +314,9 @@ pub fn check_consensus(
                         round_num
                     ),
                 ),
-                // Gap 7: SetTeamState — move the FSM to converged
                 crate::protocol::SideEffect::SetTeamState {
                     new_state: "converged".to_string(),
                 },
-                // Gap 6: summary-nudge WriteInbox — resolved in main.rs
-                // (needs config.json agent order). Emit a marker here; the
-                // vote handler emits the concrete initiator/others messages.
                 crate::protocol::SideEffect::WriteInbox {
                     agent: "*converged*".to_string(),
                     message: format!(
@@ -414,10 +418,31 @@ mod tests {
             )
         )), "FINAL_CALL must be issued before consensus");
 
-        // Phase 2: 5s window passed → Converged
+        // Phase 2: final_call exists but NO acks → still waiting (Round 151)
         let mut with_final_call = events.clone();
         with_final_call.push(ConsensusEvent::FinalCall { round: 1, ts: 4000 });
         let (outcome, _) = check_consensus(&with_final_call, &agents, 4000 + 5001);
+        assert_eq!(
+            outcome,
+            ConsensusOutcome::NoChange,
+            "Without explicit acks, consensus must NOT claim"
+        );
+
+        // Phase 3: all agents ack ok → Converged
+        let mut with_acks = with_final_call.clone();
+        with_acks.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Alpha"),
+            ack: "ok".to_string(),
+            ts: 9001,
+        });
+        with_acks.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Beta"),
+            ack: "ok".to_string(),
+            ts: 9002,
+        });
+        let (outcome, _) = check_consensus(&with_acks, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
     }
 
@@ -506,10 +531,22 @@ mod tests {
                 ConsensusEvent::FinalCall { .. }
             )
         )));
-        // Phase 2: 5s passed → Converged
+        // Phase 2: final_call, no acks → wait (Round 151); then both ack → Converged
         let mut with_final_call = events.clone();
         with_final_call.push(ConsensusEvent::FinalCall { round: 1, ts: 5000 });
-        let (outcome, _) = check_consensus(&with_final_call, &agents, 5000 + 5001);
+        with_final_call.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Alpha"),
+            ack: "ok".to_string(),
+            ts: 6000,
+        });
+        with_final_call.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Beta"),
+            ack: "ok".to_string(),
+            ts: 6001,
+        });
+        let (outcome, _) = check_consensus(&with_final_call, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
     }
 
@@ -545,10 +582,24 @@ mod tests {
                 ConsensusEvent::FinalCall { .. }
             )
         )));
-        // Phase 2: 5s window passed → Converged
+        // Phase 2: final_call but NO ack → still waiting (Round 151)
         let mut with_final_call = events.clone();
         with_final_call.push(ConsensusEvent::FinalCall { round: 1, ts: 3000 });
         let (outcome, _) = check_consensus(&with_final_call, &agents, 3000 + 5001);
+        assert_eq!(
+            outcome,
+            ConsensusOutcome::NoChange,
+            "The single agent must ack ok before consensus claims"
+        );
+        // Phase 3: agent acks ok → Converged
+        let mut with_ack = with_final_call.clone();
+        with_ack.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Alpha"),
+            ack: "ok".to_string(),
+            ts: 9001,
+        });
+        let (outcome, _) = check_consensus(&with_ack, &agents, 10000);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
     }
 
@@ -655,7 +706,22 @@ mod tests {
         store.flush().unwrap();
         assert!(final_call_ts > 0, "FINAL_CALL must be issued");
 
-        // Phase 2: 5s window passed → Converged, write ConsensusReached
+        // Phase 2: both agents ACK ok (Round 151 — explicit ack required)
+        store.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Alpha"),
+            ack: "ok".to_string(),
+            ts: final_call_ts + 1,
+        });
+        store.push(ConsensusEvent::FinalCallAck {
+            round: 1,
+            agent: AgentName::from("Beta"),
+            ack: "ok".to_string(),
+            ts: final_call_ts + 2,
+        });
+        store.flush().unwrap();
+
+        // Phase 3: all acked ok → Converged, write ConsensusReached
         let events = store.all_events();
         let (outcome, effects) = check_consensus(&events, &agents, final_call_ts + 5001);
         assert_eq!(outcome, ConsensusOutcome::Converged { round: 1 });
@@ -674,10 +740,10 @@ mod tests {
         )
         .unwrap();
         let all = store2.all_events();
-        // round_start + 2 votes + final_call + consensus_reached = 5
-        assert_eq!(all.len(), 5);
+        // round_start + 2 votes + final_call + 2 acks + consensus_reached = 7
+        assert_eq!(all.len(), 7);
         assert!(matches!(
-            all[4],
+            all[6],
             ConsensusEvent::ConsensusReached {
                 outcome: ConsensusOutcomeTag::Converged,
                 ..

@@ -768,7 +768,8 @@ const VALID_TRANSITIONS: Record<TeamState, TeamState[]> = {
     "verifying",
     "active",
   ],
-  converged: ["summarizing", "verifying", "active", "stopped", "converged"],
+  converged: ["awaiting_ack", "summarizing", "verifying", "active", "stopped", "converged"],
+  awaiting_ack: ["converged", "active", "stopped", "awaiting_ack"],
   waiting_for_user: ["active", "executing", "stopped", "waiting_for_user"],
   summarizing: ["verifying", "active", "stopped", "summarizing"],
   verifying: [
