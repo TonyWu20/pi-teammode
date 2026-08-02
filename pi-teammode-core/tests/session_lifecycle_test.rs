@@ -640,3 +640,297 @@ fn void_holds_round_until_converged() {
         content
     );
 }
+
+/// Oracle 13 (round 159, Beta 212/268, Gamma 276): resume-with-pending-
+/// final_call — a final_call that predates the awaiting_ack feature (or
+/// survived a restart) must NOT strand the round in active. The ack-wait
+/// branch re-asserts awaiting_ack (SetTeamState side effect), so the
+/// recheck poll self-heals the state and the pending acks are accepted.
+#[test]
+fn resume_with_pending_final_call_accepts_acks() {
+    // Fixture: 3/3 converged votes + a final_call already in the log; the
+    // state derives ACTIVE (no awaiting_ack transition — the old-binary
+    // artifact / a restart mid-final_call).
+    let session = LifecycleTest::start_with_setup(|dir| {
+        std::fs::write(
+            dir.path().join("consensus.jsonl"),
+            r#"{"type":"vote","round":1,"agent":"Alpha","vote":"converged","ts":100}
+{"type":"vote","round":1,"agent":"Beta","vote":"converged","ts":200}
+{"type":"vote","round":1,"agent":"Gamma","vote":"converged","ts":300}
+{"type":"final_call","round":1,"ts":400}
+"#,
+        )
+        .unwrap();
+        // state.jsonl ends at active — no awaiting_ack (the bug state).
+        std::fs::write(
+            dir.path().join("state.jsonl"),
+            r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+"#,
+        )
+        .unwrap();
+    });
+
+    let mut alpha = session.connect();
+    let mut beta = session.connect();
+    let mut gamma = session.connect();
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"subscribe","agent":"{}"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+
+    // The recheck poll must self-heal: state → awaiting_ack → acks accepted.
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut state = String::new();
+    while std::time::Instant::now() < deadline {
+        state = session.state_file();
+        if state.contains("awaiting_ack") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        state.contains("awaiting_ack"),
+        "Pending final_call must self-heal to awaiting_ack. Got: {}",
+        state
+    );
+
+    // Acks now accepted → all acked → converged.
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap(), "Ack for {} accepted after self-heal", name);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.contains("\"outcome\":\"converged\"") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        content.contains("\"outcome\":\"converged\""),
+        "All acked after resume must converge. Got: {}",
+        content
+    );
+}
+
+/// Oracle 14 (round 159, Beta 183/219, Gamma 276): void-mid-ack-phase — a
+/// guidance-void resets the state to active with only PARTIAL acks in the
+/// log. The ack-wait branch must re-assert awaiting_ack so the REMAINING
+/// acks are accepted and the round concludes (never stranded).
+#[test]
+fn void_mid_ack_phase_remaining_acks_conclude() {
+    // Fixture: final_call + Alpha's ok ack already in the log; the void
+    // (guidance) reset the state to active. Beta + Gamma acks are pending.
+    let session = LifecycleTest::start_with_setup(|dir| {
+        std::fs::write(
+            dir.path().join("consensus.jsonl"),
+            r#"{"type":"vote","round":1,"agent":"Alpha","vote":"converged","ts":100}
+{"type":"vote","round":1,"agent":"Beta","vote":"converged","ts":200}
+{"type":"vote","round":1,"agent":"Gamma","vote":"converged","ts":300}
+{"type":"final_call","round":1,"ts":400}
+{"type":"final_call_ack","round":1,"agent":"Alpha","ack":"ok","ts":500}
+{"type":"round_voided","round":1,"ts":600,"reason":"new conductor guidance pending"}
+"#,
+        )
+        .unwrap();
+        // Void's SetTeamState reset the machine to active.
+        std::fs::write(
+            dir.path().join("state.jsonl"),
+            r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+{"type":"state_transition","from":"awaiting_ack","to":"active","ts":2}
+"#,
+        )
+        .unwrap();
+    });
+
+    let mut beta = session.connect();
+    let mut gamma = session.connect();
+    for (s, name) in [(&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"subscribe","agent":"{}"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+
+    // Recheck must re-assert awaiting_ack (self-heal from the void reset).
+    // The fixture's void reset is awaiting_ack→active; the heal is
+    // active→awaiting_ack (the self-heal signature).
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut state = String::new();
+    while std::time::Instant::now() < deadline {
+        state = session.state_file();
+        if state.contains(r#""from":"active","to":"awaiting_ack""#) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        state.contains(r#""from":"active","to":"awaiting_ack""#),
+        "Post-void must re-assert awaiting_ack. Got: {}",
+        state
+    );
+
+    // Remaining acks (Beta, Gamma) accepted → all acked → converged.
+    for (s, name) in [(&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap(), "Remaining ack for {} accepted", name);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.contains("\"outcome\":\"converged\"") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        content.contains("\"outcome\":\"converged\""),
+        "Remaining acks after void must conclude the round. Got: {}",
+        content
+    );
+}
+
+/// Oracle 15 (round 159, Beta 219 — conductor 736's exact scenario):
+/// dissent-after-void — an agent who wants to veto must NEVER be stranded
+/// by the reset. After the void re-asserts awaiting_ack, the needs_discussion
+/// ack is accepted → has_dissent_ack → the round reopens.
+#[test]
+fn dissent_after_void_reopens_round() {
+    // Fixture: final_call + round_voided (guidance). No acks yet — the
+    /// agent reads the new guidance and wants to dissent.
+    let session = LifecycleTest::start_with_setup(|dir| {
+        std::fs::write(
+            dir.path().join("consensus.jsonl"),
+            r#"{"type":"vote","round":1,"agent":"Alpha","vote":"converged","ts":100}
+{"type":"vote","round":1,"agent":"Beta","vote":"converged","ts":200}
+{"type":"vote","round":1,"agent":"Gamma","vote":"converged","ts":300}
+{"type":"final_call","round":1,"ts":400}
+{"type":"round_voided","round":1,"ts":500,"reason":"new conductor guidance pending"}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("state.jsonl"),
+            r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+{"type":"state_transition","from":"awaiting_ack","to":"active","ts":2}
+"#,
+        )
+        .unwrap();
+    });
+
+    let mut gamma = session.connect();
+    let resp = session.send(&mut gamma, r#"{"op":"subscribe","agent":"Gamma"}"#);
+    assert!(resp["ok"].as_bool().unwrap());
+
+    // Re-assert awaiting_ack (self-heal).
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut state = String::new();
+    while std::time::Instant::now() < deadline {
+        state = session.state_file();
+        if state.contains(r#""from":"active","to":"awaiting_ack""#) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        state.contains(r#""from":"active","to":"awaiting_ack""#),
+        "Post-void must re-assert awaiting_ack for the veto. Got: {}",
+        state
+    );
+
+    // The veto: Gamma acks needs_discussion → round reopens (not stranded).
+    let resp = session.send(
+        &mut gamma,
+        r#"{"op":"final_call_ack","agent":"Gamma","ack":"needs_discussion"}"#,
+    );
+    assert!(resp["ok"].as_bool().unwrap(), "Dissent ack accepted (the veto must never strand)");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.contains("\"outcome\":\"needs_discussion\"") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        content.contains("\"outcome\":\"needs_discussion\""),
+        "Dissent after void must reopen the round (needs_discussion). Got: {}",
+        content
+    );
+}
+
+/// Oracle 16 (round 159, Beta 221, Gamma 282 — the strict untested window):
+/// guidance arriving BETWEEN consensus_reached and the summary write. Per
+/// Option A: the completed round is NOT retroactively voided (has_consensus
+/// _reached → AlreadyResolved); the summary proceeds; the newer guidance
+/// voids the NEXT round's convergence (one-shot reference).
+#[test]
+fn guidance_between_consensus_and_summary_does_not_void() {
+    let session = LifecycleTest::start();
+    // Round-1 consensus ALREADY in the log (the "summary written" state).
+    std::fs::write(
+        session.dir.path().join("consensus.jsonl"),
+        r#"{"type":"consensus_reached","round":1,"outcome":"converged","voters":["Alpha"],"ts":1000}
+"#,
+    )
+    .unwrap();
+
+    let mut alpha = session.connect();
+    let mut beta = session.connect();
+    let mut gamma = session.connect();
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"subscribe","agent":"{}"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+
+    // Round 2: all vote converged → final_call → acks ok → converged.
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"vote","agent":"{}","vote":"converged"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.contains("\"final_call\"") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    // Guidance written NOW (fresh mtime, AFTER round-1's consensus ts) —
+    // but round 2's acks are already in flight, so this simulates guidance
+    // arriving after round-1's consensus but before round-2 completes.
+    std::fs::create_dir_all(session.dir.path().join("topics")).unwrap();
+    std::fs::write(
+        session.dir.path().join("topics").join("001-human-input-window.md"),
+        "# Human Guidance\n\nGuidance between consensus and summary.\n",
+    )
+    .unwrap();
+
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+
+    // Round 1's consensus_reached is NOT retroactively voided (it stands),
+    // and round 2 completes its convergence. (The guidance voids round 2's
+    // NEXT convergence attempt one-shot — but the acks in the log still
+    // conclude this attempt per Read C, exactly as rounds 157/159 live.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.consensus_file();
+        if content.matches("\"outcome\":\"converged\"").count() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        content.matches("\"outcome\":\"converged\"").count() >= 2,
+        "Round-1 consensus stands AND round 2 concludes (Option A). Got: {}",
+        content
+    );
+}

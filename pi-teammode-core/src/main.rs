@@ -316,6 +316,17 @@ fn main() -> Result<()> {
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
         .context("Cannot set socket permissions")?;
 
+    // Round 159 (Beta 212, Gamma 268/276): boot-time consensus check. A
+    // final_call pending across a restart (or a mid-ack void reset) leaves
+    // the machine deriving ACTIVE with no trigger to re-run the check — the
+    // recheck poll only schedules after a vote/ack, and the ack gate
+    // (ACK_NOT_IN_PHASE) rejects acks BEFORE they could trigger it
+    // (circular). Running the check once at boot makes the self-heal
+    // deterministic: the consensus.rs ack-wait branch emits
+    // SetTeamState(awaiting_ack), healing the state before any ack arrives.
+    let boot_agents = configured_agents(&state);
+    run_consensus_check(&state, &boot_agents);
+
     eprintln!("teammode: listening on {}", socket_path.display());
 
     // Connection counter for thread naming
@@ -571,6 +582,16 @@ fn run_consensus_check(
     // guidance must be surfaced to the team before the round completes.
     // Reference advances on the void's own ConsensusReached event, so the
     // next round completes (one-shot restart guarantee, no deadlock).
+    //
+    // NAMED INVARIANT (Round 159, Beta 220, Gamma 280 — Option A):
+    // "Guidance voids an IN-FLIGHT round; a round with all acks recorded
+    // is concluded — guidance applies to the next round; dissent remains
+    // the post-guidance veto." This check runs ONLY when the outcome is
+    // Converged (i.e. BEFORE consensus_reached is recorded). Once
+    // consensus_reached exists, has_consensus_reached → AlreadyResolved,
+    // so a round that already recorded its outcome is never retroactively
+    // voided — the acks are complete expressions (Read C: a round advances
+    // iff it recorded an outcome).
     if matches!(outcome, ConsensusOutcome::Converged { .. }) {
         let guidance = latest_guidance_mtime(state);
         let reference = consensus_reference_ts(state);
@@ -1003,6 +1024,14 @@ fn dispatch(
             // (one-tool-one-usage). Record the ack event and re-run the
             // consensus check — which claims consensus only when ALL agents
             // acked ok (or voids on any needs_discussion ack).
+            //
+            // NAMED INVARIANT (Round 159, Beta 212/183, Gamma 268/276):
+            // "After ANY reset (restart/void/disconnect), the machine must
+            // re-assert awaiting_ack — never strand in active with a
+            // pending final_call." The consensus.rs ack-wait branch emits
+            // SetTeamState(awaiting_ack) whenever acks are pending, so the
+            // recheck poll self-heals the state after external resets and
+            // this gate stays open for the round's remaining acks.
             let session = current_session(state);
             if !matches!(session, AnySession::AwaitingAck(_)) {
                 return ServerResponse::error(

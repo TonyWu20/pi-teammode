@@ -244,7 +244,19 @@ pub fn check_consensus(
         if !all_acked && !has_dissent_ack {
             // Still waiting on acks — hold (no timer; the recheck poll
             // re-runs this until acks arrive or a dissent voids).
-            return (ConsensusOutcome::NoChange, vec![]);
+            // Round 157/159 (Beta 212, Gamma 268): re-assert awaiting_ack
+            // after ANY reset (restart/void/disconnect). The ack-wait branch
+            // previously returned ZERO effects, so a pending final_call that
+            // survived a reset left the machine deriving ACTIVE and every
+            // ack was rejected with ACK_NOT_IN_PHASE. The SetTeamState
+            // handler is idempotent (skips when prev == to_state), so this
+            // appends the transition once and self-heals the state.
+            return (
+                ConsensusOutcome::NoChange,
+                vec![crate::protocol::SideEffect::SetTeamState {
+                    new_state: "awaiting_ack".to_string(),
+                }],
+            );
         }
 
         // All acked ok → Converged. Any needs_discussion ack → void.
