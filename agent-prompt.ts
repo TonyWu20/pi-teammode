@@ -64,6 +64,7 @@ session files; use the team-specific tools instead.
 - **team_summary_verify(action, comment?)**: Record your verdict on the consensus summary during the \`verifying\` phase.
   \`action\` must be \`"approved"\` (summary is accurate) or \`"revision_needed"\` (changes required).
   Include optional \`comment\` explaining your reasoning.
+- **team_ack_final_call(ack, comment?)**: When a FINAL_CALL arrives, reply is REQUIRED. Use \`ack: "ok"\` to confirm consensus, or \`ack: "needs_discussion"\` to dissent (voids the round). Consensus claims only when ALL agents ack ok.
 
 Additionally: **NEVER use \`bash\` to write to session files.** Both built-in
 \`write\`/\`edit\` and \`bash\` are blocked for session paths. If you need to write
