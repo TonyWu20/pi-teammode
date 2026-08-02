@@ -1161,12 +1161,13 @@ function setupConductor(pi: ExtensionAPI): void {
           // Sort newest first (session IDs are base36 timestamps)
           sessions.sort((a, b) => b.id.localeCompare(a.id));
 
-          let sid = parts[1];
-          // Round 168 (conductor 782/797): optional resume message.
-          // Scripted path: /team resume <sid> -m "msg" → immediate, non-interactive.
           const flagIdx = parts.indexOf("-m");
           const flagMessage =
             flagIdx !== -1 ? parts.slice(flagIdx + 1).join(" ") : undefined;
+          // Round 168 (conductor 782/797): optional resume message.
+          // Scripted path: /team resume <sid> -m "msg" → immediate, non-interactive.
+          // If -m is the first argument, there is no session ID on the line.
+          let sid = parts[1] === "-m" ? undefined : parts[1];
           if (!sid) {
             // Show selector if no session ID given
             sid = await ctx.ui.select(
@@ -1182,11 +1183,15 @@ function setupConductor(pi: ExtensionAPI): void {
           // line stays: Enter again (empty) = resume WITHOUT a message;
           // type + Enter = resume WITH the message. The scripted -m path
           // skips this gate entirely (non-interactive).
+          // Round 169 fix: await ctx.ui.custom directly — `done` is the result
+          // resolver (pi's documented pattern). The previous wrapper promise
+          // never resolved (its `resolve` was never called; `done` only
+          // resolved the discarded inner promise), so the handler hung forever
+          // and blocked the main input loop.
           let message = flagMessage;
           if (flagMessage === undefined) {
-            message = await new Promise<string | undefined>((resolve) => {
-              let cancelled = false;
-              ctx.ui.custom((_tui: any, theme: any, _kb: any, done: any) => {
+            message = await ctx.ui.custom<string | undefined>(
+              (_tui: any, theme: any, _kb: any, done: any) => {
                 const c = new Container();
                 c.addChild(new Text(theme.fg("accent", theme.bold(" Resume " + sid + " ")), 1, 0));
                 c.addChild(new Text(theme.fg("dim", "Optional message on resume — Enter to skip"), 1, 0));
@@ -1194,16 +1199,15 @@ function setupConductor(pi: ExtensionAPI): void {
                 const input = new Input();
                 c.addChild(input);
                 input.onSubmit = (value: string) => { done(value.trim()); };
-                input.onEscape = () => { cancelled = true; done(undefined); };
+                input.onEscape = () => { done(undefined); };
                 input.focused = true;
                 return {
                   render: (w: number) => c.render(w),
                   invalidate: () => c.invalidate(),
                   handleInput: (data: string) => input.handleInput(data),
                 };
-              });
-              if (cancelled) resolve(undefined);
-            });
+              },
+            );
             if (message === undefined) { ctx.ui.notify("Resume cancelled.", "info"); return; }
           }
 
