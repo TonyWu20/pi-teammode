@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import { createConnection } from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder } from "@earendil-works/pi-coding-agent";
-import { Container, Text } from "@earendil-works/pi-tui";
+import { Container, Input, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import * as P from "./paths.ts";
 import { writeFileAtomic } from "./whiteboard.ts";
@@ -1023,7 +1023,7 @@ function setupConductor(pi: ExtensionAPI): void {
     description: "Team mode: start, status, inject, execute, lock, stop, resume, list",
     handler: async (args, ctx) => {
       if (!args?.trim()) {
-        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> | list | rust on|off", "info");
+        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> [-m \"msg\"] | list | rust on|off", "info");
         return;
       }
 
@@ -1162,6 +1162,11 @@ function setupConductor(pi: ExtensionAPI): void {
           sessions.sort((a, b) => b.id.localeCompare(a.id));
 
           let sid = parts[1];
+          // Round 168 (conductor 782/797): optional resume message.
+          // Scripted path: /team resume <sid> -m "msg" → immediate, non-interactive.
+          const flagIdx = parts.indexOf("-m");
+          const flagMessage =
+            flagIdx !== -1 ? parts.slice(flagIdx + 1).join(" ") : undefined;
           if (!sid) {
             // Show selector if no session ID given
             sid = await ctx.ui.select(
@@ -1172,8 +1177,38 @@ function setupConductor(pi: ExtensionAPI): void {
             sid = sid.split(/\s+/)[0]; // extract just the session ID
           }
 
+          // Round 168 (conductor 797): the two-step gate. After confirming
+          // the session, PAUSE — do NOT start the resume yet. The input
+          // line stays: Enter again (empty) = resume WITHOUT a message;
+          // type + Enter = resume WITH the message. The scripted -m path
+          // skips this gate entirely (non-interactive).
+          let message = flagMessage;
+          if (flagMessage === undefined) {
+            message = await new Promise<string | undefined>((resolve) => {
+              let cancelled = false;
+              ctx.ui.custom((_tui: any, theme: any, _kb: any, done: any) => {
+                const c = new Container();
+                c.addChild(new Text(theme.fg("accent", theme.bold(" Resume " + sid + " ")), 1, 0));
+                c.addChild(new Text(theme.fg("dim", "Optional message on resume — Enter to skip"), 1, 0));
+                c.addChild(new Text("", 1, 0));
+                const input = new Input();
+                c.addChild(input);
+                input.onSubmit = (value: string) => { done(value.trim()); };
+                input.onEscape = () => { cancelled = true; done(undefined); };
+                input.focused = true;
+                return {
+                  render: (w: number) => c.render(w),
+                  invalidate: () => c.invalidate(),
+                  handleInput: (data: string) => input.handleInput(data),
+                };
+              });
+              if (cancelled) resolve(undefined);
+            });
+            if (message === undefined) { ctx.ui.notify("Resume cancelled.", "info"); return; }
+          }
+
           const { resumeSession } = await import("./team-manager.ts");
-          const result = await resumeSession(sid, ctx);
+          const result = await resumeSession(sid, ctx, { message });
           if (!result) { ctx.ui.notify(`Cannot resume ${sid}.`, "error"); return; }
           const { session, port } = result;
           ctx.ui.notify(`Resumed! ${session.agents.length} agents. 🌐 Dashboard: http://0.0.0.0:${port}`, "info");

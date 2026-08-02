@@ -1656,6 +1656,7 @@ export async function stopTeam(session: TeamSession): Promise<void> {
 export async function resumeSession(
   sessionId: string,
   ctx: ExtensionContext,
+  opts?: { message?: string },
 ): Promise<TeamSession | null> {
   const configPath_ = P.configPath(ctx.cwd, sessionId);
   if (!fs.existsSync(configPath_)) return null;
@@ -1701,10 +1702,17 @@ export async function resumeSession(
 
   // Re-spawn all agents — they resume their session files with --resume
   const piBin = findPiBinary();
+  const baseWelcome = `Welcome back! The team session has been resumed. Read the whiteboard at \`${session.whiteboardDir}/whiteboard.md\` and pick up where you left off.`;
+  // Round 168 (conductor 782/797): optional resume message — append to the
+  // default welcome (orientation anchor preserved), whitespace-guarded.
+  const welcomeMessage =
+    opts?.message?.trim()
+      ? `${baseWelcome}\n\n${opts.message.trim()}`
+      : baseWelcome;
   for (let i = 0; i < session.agents.length; i++) {
     await launchAgentPane(session, session.agents[i], i, ctx.cwd, piBin, {
       resume: true,
-      welcomeMessage: `Welcome back! The team session has been resumed. Read the whiteboard at \`${session.whiteboardDir}/whiteboard.md\` and pick up where you left off.`,
+      welcomeMessage,
     });
   }
 
