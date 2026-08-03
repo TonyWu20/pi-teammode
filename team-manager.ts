@@ -1125,28 +1125,34 @@ function checkConsensus(session: TeamSession): void {
       );
       const elapsed = Date.now() - lastConsensus.ts;
       if (!summaryExists) {
-        // Nudge Alpha at 30s
-        if (elapsed > 30_000 && elapsed < 60_000) {
-          writeInbox(session, session.agents[0].name, {
-            from: "conductor",
-            text: `⏰ Reminder: you are the initiator for round ${lastConsensus.round}. Please write the summary to \`summary-${lastConsensus.round}.md\`.`,
-            timestamp: new Date().toISOString(),
-            read: false,
-          });
-        }
-        // Auto-recover at 60s
-        if (elapsed > 60_000) {
-          setTeamState(session, "active");
-          updateWhiteboardStatus(
-            session,
-            `Active (round ${lastConsensus.round} summary skipped — resuming discussion)`,
-          );
-          if (conductorCtx)
-            conductorCtx.ui.notify(
-              `⏰ Auto-recovered: round ${lastConsensus.round} summary was never written. Resuming.`,
-              "info",
-            );
-          return;
+        // Round 174-178 (Beta 242, Alpha 219, Gamma 317): summary-orphan
+        // handling — NUDGE loudly, never silently bounce. The old 60s
+        // auto-recovery set state to active (re-orphaning the round: the
+        // round counter advanced past the real converged round, producing
+        // phantom completions and re-votes on settled ground). The summary
+        // IS the round's completion step; the machine must hold and surface
+        // the obligation, not paper over it.
+        // Nudge the initiator at 30s / 60s / 120s (escalating).
+        const reminders = [30_000, 60_000, 120_000];
+        for (const at of reminders) {
+          if (elapsed > at && elapsed < at + 30_000) {
+            writeInbox(session, session.agents[0].name, {
+              from: "conductor",
+              text:
+                `⏰ URGENT: round ${lastConsensus.round} summary is NOT yet written. ` +
+                `The round cannot complete until \`summary-${lastConsensus.round}.md\` exists. ` +
+                `Please write it now (core question, findings, dissent, open questions, recommendations).`,
+              timestamp: new Date().toISOString(),
+              read: false,
+            });
+            if (conductorCtx) {
+              conductorCtx.ui.notify(
+                `⏰ Round ${lastConsensus.round} summary overdue — ${Math.round(elapsed / 1000)}s. Waiting (not bouncing).`,
+                "warn",
+              );
+            }
+            break;
+          }
         }
       }
     }
