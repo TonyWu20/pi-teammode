@@ -1065,8 +1065,13 @@ function appendConsensusEvent(
   fs.appendFileSync(jsonlPath, JSON.stringify(event) + "\n");
 }
 
-/** Get current round number from events */
+/** Get current round number from events — under rust-primary, prefer the
+ * machine's round (session.round — the durable mark via the resync, or the
+ * real-time transition pushes) over the best-effort audit projection. */
 function getCurrentRound(session: TeamSession): number {
+  if (typeof session.round === "number" && session.round > 0) {
+    return session.round;
+  }
   const events = readConsensusEvents(session);
   let maxRound = 0;
   for (const e of events) {
@@ -2415,6 +2420,15 @@ function connectConductorChannel(session: TeamSession): void {
               .split("\n")
               .filter((l) => l.trim());
             const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
+            if (last && typeof last.round === "number") {
+              // The mark's round is the machine's round (the durable boot
+              // truth — fsm.rs writes {state, round} at every transition);
+              // surface it so the round display never derives from the
+              // best-effort audit projection (the crash window: a death
+              // between emit_audit and write_mark keeps the mark's round,
+              // loses the audit's line).
+              session.round = last.round;
+            }
             if (last && typeof last.state === "string") {
               // The two-state boot: complete holds; anything else is active.
               lastTo = last.state === "complete" ? "complete" : "active";
@@ -2477,6 +2491,12 @@ function connectConductorChannel(session: TeamSession): void {
         // tool gates track the machine, and the state-driven prompts fire.
         if (msg.op === OPS.STATE && typeof msg.to === "string") {
           session.state = msg.to as TeamState;
+          if (typeof msg.round === "number") {
+            // The transition pushes carry the machine's round (the 363 fix);
+            // apply it — the round display reads the durable/real-time source,
+            // never the best-effort audit projection.
+            session.round = msg.round;
+          }
           applyStateToolRestrictions(msg.to);
           updateWhiteboardStatus(session, msg.to);
           continue;
