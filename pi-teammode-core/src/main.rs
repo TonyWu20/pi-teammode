@@ -640,8 +640,14 @@ fn run_consensus_check(
 
     // Gap 8: if this re-check itself issues a FINAL_CALL (edge case) or the
     // window is still pending, schedule another re-check.
+    // Round 174-178 (Beta 237, Gamma 306): scope to the CURRENT round's
+    // final_call — `any FinalCall` in the WHOLE log matched the OLD round's
+    // final_call after a consensus advanced the round, scheduling an
+    // infinite 5.5s poll loop that kept the machine busy and delayed the
+    // summary phase by minutes (the conductor's "wasted 2-3 rounds").
+    let current_rnd = current_round(&state.events.all_events());
     let needs_recheck = matches!(outcome, ConsensusOutcome::NoChange)
-        && state.events.all_events().iter().any(|e| matches!(e, ConsensusEvent::FinalCall { .. }));
+        && state.events.all_events().iter().any(|e| matches!(e, ConsensusEvent::FinalCall { round, .. } if *round == current_rnd));
     if needs_recheck {
         let state_for_recheck = Arc::clone(state);
         let agents_for_recheck = active_agents.clone();
@@ -999,9 +1005,12 @@ fn dispatch(
                 e,
                 SideEffect::AppendConsensusEvent(ConsensusEvent::FinalCall { .. })
             ));
+            // Round 174-178 (Beta 237, Gamma 306): scope to the current
+            // round's final_call — same infinite-loop fix as the recheck poll.
+            let current_rnd = current_round(&events);
             let needs_recheck = final_call_issued
                 || (matches!(outcome, ConsensusOutcome::NoChange)
-                    && events.iter().any(|e| matches!(e, ConsensusEvent::FinalCall { .. })));
+                    && events.iter().any(|e| matches!(e, ConsensusEvent::FinalCall { round, .. } if *round == current_rnd)));
             if needs_recheck {
                 let state_for_recheck = Arc::clone(state);
                 let agents_for_recheck = active_agents.clone();

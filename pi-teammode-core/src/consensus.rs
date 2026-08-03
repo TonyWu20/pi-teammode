@@ -241,7 +241,7 @@ pub fn check_consensus(
         });
         let all_acked = active_agents.iter().all(|a| acked_agents.contains(a));
 
-        if !all_acked && !has_dissent_ack {
+        if !all_acked && !has_dissent_ack && final_call_ts.is_some() {
             // Still waiting on acks — hold (no timer; the recheck poll
             // re-runs this until acks arrive or a dissent voids).
             // Round 157/159 (Beta 212, Gamma 268): re-assert awaiting_ack
@@ -251,6 +251,11 @@ pub fn check_consensus(
             // ack was rejected with ACK_NOT_IN_PHASE. The SetTeamState
             // handler is idempotent (skips when prev == to_state), so this
             // appends the transition once and self-heals the state.
+            // Round 174-178 (Beta 237, Gamma 306): explicit final_call guard
+            // — awaiting_ack is only valid while a final_call is pending for
+            // THIS round. Without it, a stale-round check could re-assert
+            // awaiting_ack AFTER consensus (the ghost converged →
+            // awaiting_ack transitions in the live trail).
             return (
                 ConsensusOutcome::NoChange,
                 vec![crate::protocol::SideEffect::SetTeamState {

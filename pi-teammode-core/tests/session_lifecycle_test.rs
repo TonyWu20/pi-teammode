@@ -934,3 +934,104 @@ fn guidance_between_consensus_and_summary_does_not_void() {
         content
     );
 }
+
+/// Oracle 17 (round 174-178, Beta 237, Gamma 306): recheck-scoping — after a
+/// convergence, the 5.5s recheck poll must NOT keep firing. The old `any
+/// FinalCall` check matched the PREVIOUS round's final_call after the round
+/// advanced, spawning an infinite poll loop (the conductor's "wasted 2-3
+/// rounds" + the 320s summary delay). After convergence + ack, wait past the
+/// recheck window and assert NO ghost awaiting_ack transitions appear.
+#[test]
+fn no_ghost_recheck_after_consensus() {
+    let session = LifecycleTest::start();
+    let mut alpha = session.connect();
+    let mut beta = session.connect();
+    let mut gamma = session.connect();
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"subscribe","agent":"{}"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"vote","agent":"{}","vote":"converged"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    // Round 151: acks required before converged.
+    for (s, name) in [(&mut alpha, "Alpha"), (&mut beta, "Beta"), (&mut gamma, "Gamma")] {
+        let resp = session.send(s, &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name));
+        assert!(resp["ok"].as_bool().unwrap());
+    }
+    // Wait for the final_call + acks → converged.
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let mut state = String::new();
+    while std::time::Instant::now() < deadline {
+        state = session.state_file();
+        if state.contains("\"to\":\"converged\"") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        state.contains("\"to\":\"converged\""),
+        "Round 1 must converge. Got: {}",
+        state
+    );
+    // The ack-wait branch may have re-asserted awaiting_ack during the ack
+    // phase — count the converged→awaiting_ack ghost pattern BEFORE the
+    // recheck window (the ack phase is legitimate; post-convergence ghosts
+    // are not). Record the converged count as the baseline.
+    let converged_baseline = state.matches("\"to\":\"converged\"").count();
+
+    // Wait past the 5.5s recheck poll window. With the fix, NO further poll
+    // fires (the current round has no pending final_call) — the state file
+    // must NOT gain ghost awaiting_ack → converged cycles.
+    thread::sleep(Duration::from_millis(7000));
+    let after = session.state_file();
+    assert!(
+        after.matches("\"to\":\"converged\"").count() == converged_baseline,
+        "No ghost recheck cycles after convergence. Before: {}, after: {}. Got: {}",
+        converged_baseline,
+        after.matches("\"to\":\"converged\"").count(),
+        after
+    );
+}
+
+/// Oracle 18 (round 174-178, Beta 237, Gamma 306): the ack-wait re-assertion
+/// must be guarded by a final_call existing for the round. A `converged →
+/// awaiting_ack` transition must only appear AFTER a final_call — never as a
+/// ghost on a round with no final_call (the live ghost at 170ms post-consensus).
+#[test]
+fn no_awaiting_ack_without_final_call() {
+    let session = LifecycleTest::start();
+    // Fixture: a converged round 1 with NO final_call event for any round —
+    // the ghost-triggering state (stale acks, no final_call).
+    std::fs::write(
+        session.dir.path().join("consensus.jsonl"),
+        r#"{"type":"consensus_reached","round":1,"outcome":"converged","voters":["Alpha"],"ts":100}
+{"type":"final_call_ack","round":1,"agent":"Alpha","ack":"ok","ts":200}
+"#,
+    )
+    .unwrap();
+    // state ends at converged (the post-consensus state).
+    std::fs::write(
+        session.dir.path().join("state.jsonl"),
+        r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+{"type":"state_transition","from":"active","to":"converged","ts":2}
+"#,
+    )
+    .unwrap();
+
+    let mut alpha = session.connect();
+    let resp = session.send(&mut alpha, r#"{"op":"subscribe","agent":"Alpha"}"#);
+    assert!(resp["ok"].as_bool().unwrap());
+
+    // No new votes — just the boot check + idle. The ack-wait branch must
+    // NOT re-assert awaiting_ack (no final_call exists for the current
+    // round). Wait past the recheck window and assert no ghost.
+    thread::sleep(Duration::from_millis(7000));
+    let state = session.state_file();
+    assert!(
+        !state.contains("\"to\":\"awaiting_ack\""),
+        "No awaiting_ack re-assertion without a final_call. Got: {}",
+        state
+    );
+}
