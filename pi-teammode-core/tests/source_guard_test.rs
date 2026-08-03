@@ -1,7 +1,7 @@
 //! The source-guard contract (CI, first — the anti-fooling mechanism).
 //!
 //! Enforces the executed-set doctrine (150) against the SOURCE:
-//! 1. The executed set is exactly 12 methods / 10 arcs (fsm.rs).
+//! 1. The executed set is exactly 14 methods / 12 arcs (fsm.rs).
 //! 2. The machine (machine.rs) calls ONLY the executed methods + the
 //!    construction/query helpers — no generic transition builder.
 //! 3. The machine path has NO unwrap/expect/panic (criterion 5).
@@ -9,14 +9,16 @@
 
 use std::path::Path;
 
-const EXECUTED_METHODS: [&str; 12] = [
+const EXECUTED_METHODS: [&str; 14] = [
     // ops (2)
     "cast_vote",
     "record_ack",
-    // arcs (10)
+    // arcs (12: the 10 + the A5 guidance voids — Converged/Verifying → Active)
     "issue_final_call",
     "all_acked_ok",
     "ack_dissented",
+    "round_voided",
+    "round_voided",
     "round_voided",
     "start_verification",
     "verify_revision_needed",
@@ -50,9 +52,10 @@ fn read(rel: &str) -> String {
 }
 
 /// The executed set: every `pub fn` inside an `impl TypedSession<...>` block
-/// in fsm.rs is one of the 12; all 12 are present.
+/// in fsm.rs is one of the 14; all 14 are present (round_voided ×3 — the
+/// AwaitingAck + the A5 Converged/Verifying guidance voids).
 #[test]
-fn executed_set_is_exactly_12_methods() {
+fn executed_set_is_exactly_14_methods() {
     let fsm = read("src/fsm.rs");
     let mut methods = Vec::new();
     let mut in_impl = false;
@@ -85,7 +88,7 @@ fn executed_set_is_exactly_12_methods() {
     expected.sort();
     assert_eq!(
         methods, expected,
-        "The executed set must be exactly the 12 methods (no drift, no extras)"
+        "The executed set must be exactly the 14 methods (no drift, no extras)"
     );
 }
 

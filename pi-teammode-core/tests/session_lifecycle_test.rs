@@ -456,15 +456,16 @@ fn cap_three_reaches_waiting_for_user() {
     );
 }
 
-/// A NEW human-input topic (the HumanGuidance channel event) newer than the
-/// seal voids the in-flight convergence — round_voided, NEVER
-/// consensus_reached (the P0 cluster).
+/// A NEW human-input topic (the HumanGuidance channel event) voids the
+/// in-flight convergence IMMEDIATELY — round_voided, NEVER consensus_reached
+/// (the P0 cluster + A5, guidance 459/464: the guidance returns the machine
+/// to Active from any non-active state, here the ack phase).
 #[test]
 fn guidance_voids_pending_consensus_once() {
     let session = LifecycleTest::start();
     let (mut alpha, mut beta, mut gamma) = session.subscribe_all();
 
-    // Guidance arrives BEFORE the acks complete.
+    // The votes reach the ack phase.
     for (s, name) in [
         (&mut alpha, "Alpha"),
         (&mut beta, "Beta"),
@@ -477,9 +478,20 @@ fn guidance_voids_pending_consensus_once() {
         assert!(resp["ok"].as_bool().unwrap());
     }
     session.wait_for_audit("final_call", "final_call issued");
+
+    // A5: the guidance voids the pending round immediately (the machine is
+    // AwaitingAck — the arm runs the void arc, not a reference-only update).
     let resp = session.send(&mut alpha, r#"{"op":"human_guidance"}"#);
     assert!(resp["ok"].as_bool().unwrap(), "human_guidance accepted");
+    let content = session.wait_for_audit("round_voided", "round voided");
+    assert!(
+        !content.contains("consensus_reached"),
+        "A guidance-void must NOT emit consensus_reached. Got: {}",
+        content
+    );
 
+    // The machine is Active again — the stale acks are rejected; the round
+    // re-votes.
     for (s, name) in [
         (&mut alpha, "Alpha"),
         (&mut beta, "Beta"),
@@ -489,15 +501,12 @@ fn guidance_voids_pending_consensus_once() {
             s,
             &format!(r#"{{"op":"final_call_ack","agent":"{}","ack":"ok"}}"#, name),
         );
-        assert!(resp["ok"].as_bool().unwrap(), "{} ack", name);
+        assert!(
+            !resp["ok"].as_bool().unwrap(),
+            "{} ack rejected after the void (the machine is Active)",
+            name
+        );
     }
-
-    let content = session.wait_for_audit("round_voided", "round voided");
-    assert!(
-        !content.contains("consensus_reached"),
-        "A guidance-void must NOT emit consensus_reached. Got: {}",
-        content
-    );
 }
 
 /// After a guidance-void the agents RE-VOTE IN THE SAME ROUND (the counter
@@ -665,57 +674,54 @@ fn dissent_after_void_reopens_round() {
     session.wait_for_audit("ack_dissented", "dissent transitions back to active");
 }
 
-/// Guidance arriving BETWEEN consensus and the summary does NOT retroactively
-/// void the completed round — the machine is Converged/Verifying (the void
-/// check only runs at the would-be convergence). The summary proceeds.
+/// Guidance arriving in Converged (between the consensus and the summary)
+/// returns the machine to ACTIVE (A5, guidance 459/464 — the RESTORED old
+/// behavior: injectHumanMessage cleared the stuck states to active). The
+/// same round re-votes; the summary/verify phase aborts.
 #[test]
-fn guidance_between_consensus_and_summary_does_not_void() {
+fn guidance_in_converged_returns_to_active() {
     let session = LifecycleTest::start();
     let (mut alpha, mut beta, mut gamma) = session.subscribe_all();
     session.converge_round(&mut alpha, &mut beta, &mut gamma);
 
-    // Guidance arrives during Converged — a reference update, never a
-    // transition, never a void.
+    // A5: the guidance in Converged runs the void arc — back to Active.
     let resp = session.send(&mut alpha, r#"{"op":"human_guidance"}"#);
     assert!(resp["ok"].as_bool().unwrap());
-
-    // The summary proceeds and completes.
-    std::fs::write(session.dir.path().join("summary-1.md"), "# Summary\n").unwrap();
-    let resp = session.send(
-        &mut alpha,
-        r#"{"op":"summary_verify","agent":"Alpha","action":"approved"}"#,
-    );
-    assert!(resp["ok"].as_bool().unwrap());
-    let resp = session.send(
-        &mut beta,
-        r#"{"op":"summary_verify","agent":"Beta","action":"approved"}"#,
-    );
-    assert!(resp["ok"].as_bool().unwrap());
-    let resp = session.send(
-        &mut gamma,
-        r#"{"op":"summary_verify","agent":"Gamma","action":"approved"}"#,
-    );
-    assert!(resp["ok"].as_bool().unwrap());
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut mark = String::new();
-    while std::time::Instant::now() < deadline {
-        mark = session.mark();
-        if mark.contains("complete") {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    let content = session.wait_for_audit("round_voided", "the guidance voids the convergence");
+    // The audit legitimately holds the earlier consensus_reached (the round
+    // converged before the guidance) — the VOID LINE itself must not be a
+    // consensus_reached event.
+    let void_line = content
+        .lines()
+        .find(|l| l.contains("round_voided"))
+        .expect("round_voided line present");
     assert!(
-        mark.contains("complete"),
-        "Guidance between consensus and summary must NOT void the completed round. Mark: {}",
-        mark
+        !void_line.contains("consensus_reached"),
+        "The guidance void must NOT emit consensus_reached. Got: {}",
+        void_line
     );
-    assert_eq!(
-        session.audit().matches("round_voided").count(),
-        0,
-        "No void may occur in the converge→verify→complete path"
-    );
+
+    // The machine is Active — the summary/verify phase is aborted; the ops
+    // are rejected; the same round re-votes.
+    std::fs::write(session.dir.path().join("summary-1.md"), "# Summary\n").unwrap();
+    for (s, name) in [
+        (&mut alpha, "Alpha"),
+        (&mut beta, "Beta"),
+        (&mut gamma, "Gamma"),
+    ] {
+        let resp = session.send(
+            s,
+            &format!(
+                r#"{{"op":"summary_verify","agent":"{}","action":"approved"}}"#,
+                name
+            ),
+        );
+        assert!(
+            !resp["ok"].as_bool().unwrap(),
+            "{} summary_verify rejected after the void (the machine is Active)",
+            name
+        );
+    }
 }
 
 /// Write-time wikilink validation is AUDIT-ONLY (guidance 266): a topic

@@ -953,7 +953,27 @@ function setupAgent(
       }
       if (triggerIndex === -1) return false; // No trigger found
 
-      // 2. Check entries AFTER the trigger for team-tool usage
+      // 2. Check entries AFTER the trigger for team-tool usage.
+      // A3 (guidance 443): a FAILED team-tool call does not satisfy the
+      // nudge — the empty-write backdoor's second half (a rejected empty
+      // write must not count as participation). The tool results carry the
+      // error state; the failed call IDs are collected and excluded.
+      const failedCalls = new Set<string>();
+      for (const entry of entries.slice(triggerIndex + 1)) {
+        if (entry.type !== "message") continue;
+        const msg = entry.message;
+        if (!msg) continue;
+        if (msg.role === "tool" || msg.role === "function") {
+          const rcontent = msg.content;
+          const rblocks = Array.isArray(rcontent) ? rcontent : [rcontent];
+          for (const b of rblocks) {
+            if (b && (b.isError || b.error)) {
+              const id = b.callId || b.toolCallId || b.id;
+              if (id) failedCalls.add(id);
+            }
+          }
+        }
+      }
       let hasAssistantAfter = false;
       for (let i = triggerIndex + 1; i < entries.length; i++) {
         const entry = entries[i];
@@ -961,7 +981,7 @@ function setupAgent(
         const msg = entry.message;
         if (!msg || msg.role !== "assistant") continue;
         hasAssistantAfter = true;
-        if (entryHasTeamToolCall(msg, toolCfg)) {
+        if (entryHasTeamToolCall(msg, toolCfg, failedCalls)) {
           return false; // Agent used the required tool — resolved
         }
       }
@@ -990,14 +1010,25 @@ function setupAgent(
   }
 
   /** Check if an assistant message contains a team-tool usage that satisfies the nudge.
-   *  toolCfg.require: only these tools count. toolCfg.exclude: these tools do NOT count. */
-  function entryHasTeamToolCall(msg: any, toolCfg: { require?: Set<string>; exclude: Set<string> }): boolean {
+   *  toolCfg.require: only these tools count. toolCfg.exclude: these tools do NOT count.
+   *  A3 (guidance 443): a call whose result errored (failedCalls) does NOT count. */
+  function entryHasTeamToolCall(
+    msg: any,
+    toolCfg: { require?: Set<string>; exclude: Set<string> },
+    failedCalls: Set<string>,
+  ): boolean {
     const content = msg.content;
     if (!content) return false;
     const blocks = Array.isArray(content) ? content : [content];
     return blocks.some((b: any) => {
       // Match by tool name — block type strings vary across pi versions ("ToolCall", "tool_call", "tool_use", etc.)
       const toolName = b.toolName || b.name || b.tool || "";
+      // A failed call (the result errored — collected from the tool messages,
+      // or the inline error markers some versions attach to the call block)
+      // does not satisfy the nudge.
+      const id = b.callId || b.toolCallId || b.id || "";
+      if (failedCalls.has(id)) return false;
+      if (b && (b.isError || b.error)) return false;
       if (toolCfg.require) return toolCfg.require.has(toolName);
       return TEAM_TOOL_NAMES.has(toolName) && !toolCfg.exclude.has(toolName);
     });

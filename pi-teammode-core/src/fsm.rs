@@ -221,6 +221,18 @@ impl TypedSession<ConvergedTag> {
             .emit_audit(SessionState::Verifying, Trigger::VerificationStarted);
         TypedSession::new(self.recorder.clone())
     }
+
+    /// Converged → Active: human guidance superseded the convergence (A5,
+    /// guidance 459/464 — the old injectHumanMessage cleared the stuck
+    /// states to active). The same semantic as the awaiting_ack void — the
+    /// round's working set resets and re-votes; the RoundVoided append
+    /// (raised by the state function) seals the guidance as handled. Pure
+    /// move.
+    pub fn round_voided(self) -> TypedSession<ActiveTag> {
+        self.recorder
+            .emit_audit(SessionState::Active, Trigger::RoundVoided);
+        TypedSession::new(self.recorder.clone())
+    }
 }
 
 impl TypedSession<VerifyingTag> {
@@ -228,6 +240,15 @@ impl TypedSession<VerifyingTag> {
     pub fn verify_revision_needed(self) -> TypedSession<ActiveTag> {
         self.recorder
             .emit_audit(SessionState::Active, Trigger::RevisionNeeded);
+        TypedSession::new(self.recorder.clone())
+    }
+
+    /// Verifying → Active: human guidance superseded the verify phase (A5,
+    /// guidance 459/464). The round's working set resets and re-votes — the
+    /// same semantic as the awaiting_ack void. Pure move.
+    pub fn round_voided(self) -> TypedSession<ActiveTag> {
+        self.recorder
+            .emit_audit(SessionState::Active, Trigger::RoundVoided);
         TypedSession::new(self.recorder.clone())
     }
 

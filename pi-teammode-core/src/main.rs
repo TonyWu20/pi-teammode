@@ -40,6 +40,9 @@ struct ServerState {
     machine_tx: mpsc::Sender<MachineOp>,
     whiteboard_dir: PathBuf,
     started_at: Timestamp,
+    /// A1 (guidance 426): the write handlers notify the other agents — the
+    /// inbox message + the wake (the machine's own voice for write events).
+    inbox_writer: crate::persistence::InboxWriter,
 }
 
 impl ServerState {
@@ -56,8 +59,9 @@ impl ServerState {
                 notify_channels: Mutex::new(HashMap::new()),
                 conductor_channel: Mutex::new(None),
                 machine_tx,
-                whiteboard_dir,
+                whiteboard_dir: whiteboard_dir.clone(),
                 started_at: now_ms(),
+                inbox_writer: crate::persistence::InboxWriter::new(whiteboard_dir.join("inboxes")),
             },
             notify_rx,
         )
@@ -517,12 +521,43 @@ fn forward_to_machine(
     reply_rx.recv().ok()
 }
 
+/// A1 (guidance 426): a whiteboard/topic write is a TEAM event — notify the
+/// other subscribed agents (the inbox message + the wake). The writer is
+/// skipped. Failures surface — never silent.
+fn notify_whiteboard_update(state: &Arc<ServerState>, agent: &AgentName, label: &str) {
+    let message = format!("Whiteboard updated by {}: {}", agent.0, label);
+    let targets: Vec<AgentName> = match state.notify_channels.lock() {
+        Ok(m) => m.keys().cloned().collect(),
+        Err(poisoned) => poisoned.into_inner().keys().cloned().collect(),
+    };
+    for target in targets {
+        if target == *agent {
+            continue;
+        }
+        if let Err(e) = state.inbox_writer.append(&target, &message) {
+            tracing::error!(target = "teammode", error = %e, "whiteboard-update inbox write failed");
+            state.push_conductor(&format!(
+                "status:whiteboard-update inbox write failed for {}",
+                target.0
+            ));
+            continue;
+        }
+        let payload = r#"{"op":"notify","type":"inbox"}"#.to_string();
+        if let Err(e) = state.notify_tx.send(ServerMessage::ToAgent {
+            agent: target,
+            payload,
+        }) {
+            tracing::error!(target = "teammode", error = %e, "whiteboard-update wake send failed");
+        }
+    }
+}
+
 /// Whiteboard write — read-modify-write the named section (direct, non-gated).
 fn handle_whiteboard_write(
     state: &Arc<ServerState>,
     section: &str,
     content: &str,
-    _agent: &AgentName,
+    agent: &AgentName,
 ) -> Option<ServerResponse> {
     let whiteboard_path = state.whiteboard_dir.join("whiteboard.md");
     let existing = match fs::read_to_string(&whiteboard_path) {
@@ -546,6 +581,8 @@ fn handle_whiteboard_write(
             None,
         ));
     }
+    // A1 (guidance 426): the write is a team event — the machine says so.
+    notify_whiteboard_update(state, agent, section);
     Some(ServerResponse::ok())
 }
 
@@ -697,6 +734,8 @@ fn handle_topic_write(
             None,
         ));
     }
+    // A1 (guidance 426): the write is a team event — the machine says so.
+    notify_whiteboard_update(state, agent, path);
     Some(ServerResponse::ok())
 }
 

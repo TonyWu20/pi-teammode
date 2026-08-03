@@ -237,6 +237,15 @@ impl MachineCtx {
         self.execute_effect(SideEffect::AppendConsensusEvent(ev));
     }
 
+    /// A5 (guidance 459/464): a guidance-triggered transition marks the
+    /// guidance HANDLED — the reopen/return paths raise the seal explicitly
+    /// (the void path raises it naturally via the RoundVoided append).
+    /// Without it, the resumed round's first convergence would void (the
+    /// guidance is still newer than the old seal — the boot-zero class).
+    fn raise_seal(&mut self) {
+        self.last_seal_ts = self.last_seal_ts.max(now_ms());
+    }
+
     /// The guidance-void check: guidance arrived (channel event) AFTER the
     /// last seal. Machine-held references — no filesystem scan.
     fn guidance_pending(&self) -> bool {
@@ -621,6 +630,18 @@ fn run_awaiting_ack(
             MachineOp::HumanGuidance { reply } => {
                 ctx.record_guidance();
                 reply.send(ServerResponse::ok()).ok();
+                // A5 (guidance 459/464): the guidance voids the pending round
+                // IMMEDIATELY — the same arc as the ack-evaluation void (the
+                // RoundVoided append raises the seal; never advances; the
+                // same round re-votes).
+                ctx.append_round_voided();
+                ctx.reset_round();
+                ctx.push_transition(
+                    SessionState::Active,
+                    Trigger::RoundVoided,
+                    ctx.working_set.round,
+                );
+                return run_active(session.round_voided(), rx, ctx);
             }
             MachineOp::Vote { .. } => {
                 reply_reject(&op, &mut ctx, ErrorCode::AckNotInPhase);
@@ -661,6 +682,17 @@ fn run_converged(
             MachineOp::HumanGuidance { reply } => {
                 ctx.record_guidance();
                 reply.send(ServerResponse::ok()).ok();
+                // A5 (guidance 459/464): the guidance supersedes the
+                // convergence — the void arc (the RoundVoided append raises
+                // the seal; the same round re-votes).
+                ctx.append_round_voided();
+                ctx.reset_round();
+                ctx.push_transition(
+                    SessionState::Active,
+                    Trigger::RoundVoided,
+                    ctx.working_set.round,
+                );
+                return run_active(session.round_voided(), rx, ctx);
             }
             _ => reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive),
         }
@@ -701,6 +733,17 @@ fn run_verifying(
             MachineOp::HumanGuidance { reply } => {
                 ctx.record_guidance();
                 reply.send(ServerResponse::ok()).ok();
+                // A5 (guidance 459/464): the guidance supersedes the verify
+                // phase — the void arc (the RoundVoided append raises the
+                // seal; the same round re-votes).
+                ctx.append_round_voided();
+                ctx.reset_round();
+                ctx.push_transition(
+                    SessionState::Active,
+                    Trigger::RoundVoided,
+                    ctx.working_set.round,
+                );
+                return run_active(session.round_voided(), rx, ctx);
             }
             _ => reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive),
         }
@@ -809,7 +852,31 @@ fn run_waiting_for_user(
             }
             MachineOp::HumanGuidance { reply } => {
                 ctx.record_guidance();
-                reply.send(ServerResponse::ok()).ok();
+                // A5 (guidance 459/464): the guidance IS the human's
+                // response — the wait aborts, the discussion reopens (the
+                // user_responded arc, the new-round mark-writer). The
+                // explicit seal raise marks the guidance handled — the
+                // resumed round's first convergence must not void.
+                let recorder = session.recorder().clone();
+                ctx.begin_new_round();
+                match session.user_responded() {
+                    Ok(next) => {
+                        ctx.raise_seal();
+                        ctx.push_transition(
+                            SessionState::Active,
+                            Trigger::UserResponded,
+                            ctx.working_set.round,
+                        );
+                        reply.send(ServerResponse::ok()).ok();
+                        return run_active(next, rx, ctx);
+                    }
+                    Err(e) => {
+                        ctx.rollback_new_round();
+                        ctx.surface_error(&e);
+                        reply.send(ServerResponse::from(e)).ok();
+                        session = TypedSession::new(recorder);
+                    }
+                }
             }
             _ => reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive),
         }
@@ -846,7 +913,32 @@ fn run_complete(
             }
             MachineOp::HumanGuidance { reply } => {
                 ctx.record_guidance();
-                reply.send(ServerResponse::ok()).ok();
+                // A5 (guidance 459/464): the guidance reopens the completed
+                // session — the return_to_active arc (round N+1, the
+                // mark-writer). The explicit seal raise marks the guidance
+                // handled — the reopened round's first convergence must not
+                // void (Alpha's detail: the reopen is not a RoundVoided
+                // append, so the seal would otherwise stay old).
+                let recorder = session.recorder().clone();
+                ctx.begin_new_round();
+                match session.return_to_active() {
+                    Ok(next) => {
+                        ctx.raise_seal();
+                        ctx.push_transition(
+                            SessionState::Active,
+                            Trigger::ConductorReopen,
+                            ctx.working_set.round,
+                        );
+                        reply.send(ServerResponse::ok()).ok();
+                        return run_active(next, rx, ctx);
+                    }
+                    Err(e) => {
+                        ctx.rollback_new_round();
+                        ctx.surface_error(&e);
+                        reply.send(ServerResponse::from(e)).ok();
+                        session = TypedSession::new(recorder);
+                    }
+                }
             }
             _ => reply_reject(&op, &mut ctx, ErrorCode::SessionComplete),
         }
@@ -989,8 +1081,10 @@ mod tests {
         (ctx, dir)
     }
 
-    /// The seal is raised ONLY by ConsensusReached/RoundVoided appends — a
-    /// swap at the seal assignment site (vs the guidance site) fails this.
+    /// The seal is raised by the ConsensusReached/RoundVoided appends AND
+    /// the A5 guidance-handling raise (raise_seal — the reopen/return paths;
+    /// the void path raises it naturally via the RoundVoided append). A swap
+    /// at the seal assignment site (vs the guidance site) fails this.
     #[test]
     fn seal_raised_only_by_consensus_or_void() {
         let (mut ctx, _dir) = ctx();
@@ -1020,6 +1114,19 @@ mod tests {
         ));
         assert_eq!(ctx.last_seal_ts, Timestamp(7000));
         assert_eq!(ctx.last_guidance_ts, Timestamp(0));
+
+        // A5: the guidance-handling raise (the reopen/return paths — the
+        // mark-writers that do not append a consensus/void event).
+        ctx.raise_seal();
+        assert!(
+            ctx.last_seal_ts > Timestamp(7000),
+            "the guidance-handling raise must move the seal"
+        );
+        assert_eq!(
+            ctx.last_guidance_ts,
+            Timestamp(0),
+            "the raise must not move the guidance reference"
+        );
     }
 
     /// The guidance reference is raised ONLY by the HumanGuidance handler —

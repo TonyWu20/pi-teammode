@@ -143,6 +143,29 @@ const VOTE_BANNED_STATES = [
   "complete",
 ];
 const REMOVED_TOOLS = ["team_vote"];
+
+/** A4 (guidance 161): under rust-primary the agent tool gates read the
+ * config's state (team_silent's readConfig) — keep it in sync with the
+ * machine's pushed state. A minimal field write; the machine's typed state
+ * is the authority (no setTeamState validation/state.jsonl appends). */
+function syncConfigState(session: TeamSession, state: string): void {
+  if ((session as any).rustActive !== true) return;
+  try {
+    const cfg = JSON.parse(
+      fs.readFileSync(P.configPath(process.cwd(), session.id), "utf-8"),
+    );
+    if (cfg.state !== state) {
+      cfg.state = state;
+      writeFileAtomic(
+        P.configPath(process.cwd(), session.id),
+        JSON.stringify(cfg, null, 2),
+      );
+    }
+  } catch {
+    /* best-effort — the in-memory session.state still tracks the machine */
+  }
+}
+
 export function applyStateToolRestrictions(state: string): void {
   if (!conductorApi?.getActiveTools || !conductorApi?.setActiveTools) return;
   try {
@@ -562,25 +585,6 @@ async function handleChanges(
     return; // suppressed
   }
 
-  // Consensus-trigger: topic containing "consensus-trigger" forces a consensus check
-  for (const f of changedFiles) {
-    if (f.startsWith("topics/")) {
-      const content = readFile(session, f);
-      if (content && content.includes("consensus-trigger")) {
-        // Reset stuck states before checking
-        if (
-          session.state === "converged" ||
-          session.state === "summarizing" ||
-          session.state === "verifying"
-        ) {
-          setTeamState(session, "active");
-        }
-        checkConsensus(session);
-        break;
-      }
-    }
-  }
-
   // Check if summary was just written — cover initial write AND revision after REVISION_NEEDED
   const hasNewSummary = changedFiles.some((f) =>
     /^summary(-\d+)?\.md$/.test(f),
@@ -648,13 +652,17 @@ async function handleChanges(
     }
   }
 
-  // Notify all other agents via inbox
+  // A1 (guidance 426): under rust-primary the MACHINE emits the write
+  // notifications (the write handlers' notify_whiteboard_update — the
+  // machine's own voice); the watcher's every-write broadcast here was the
+  // ack-loop's source (write → broadcast → nudge → ack-write → broadcast).
+  // It retires under rust-primary. The TS-only path keeps it.
   const filesList = changedFiles
     .filter((f) => f.startsWith("topics/"))
     .map((f) => f.replace("topics/", ""))
     .join(", ");
 
-  if (filesList) {
+  if (filesList && (session as any).rustActive !== true) {
     broadcastToAll(
       session,
       "conductor",
@@ -2485,6 +2493,7 @@ function connectConductorChannel(session: TeamSession): void {
             // stale and the tool gating following the stale state).
             session.state = lastTo as TeamState;
             applyStateToolRestrictions(lastTo);
+            syncConfigState(session, lastTo);
             updateWhiteboardStatus(session, lastTo);
           } else {
             try {
@@ -2532,6 +2541,7 @@ function connectConductorChannel(session: TeamSession): void {
             session.round = msg.round;
           }
           applyStateToolRestrictions(msg.to);
+          syncConfigState(session, msg.to);
           updateWhiteboardStatus(session, msg.to);
           continue;
         }
@@ -2888,16 +2898,22 @@ async function handleWriteOp(session: TeamSession, msg: any): Promise<object> {
   if (!target.startsWith(session.whiteboardDir)) {
     return { ok: false, error: "Path outside session directory" };
   }
+  // A2 (guidance 443): the raw input must be a non-empty string. The empty
+  // write was a silent backdoor — it satisfied the nudge, was accepted (the
+  // old guard checked the MERGED content, which never fails for the section
+  // merge), and changed nothing (no watcher broadcast). Reject it visibly.
+  if (typeof msg.content !== "string" || !msg.content.trim()) {
+    return {
+      ok: false,
+      error: "content is required and must be a non-empty string",
+    };
+  }
   let content = msg.content;
   if (msg.op === OPS.WHITEBOARD_WRITE && msg.section) {
     const existing = fs.existsSync(target)
       ? fs.readFileSync(target, "utf-8")
       : "";
     content = applySectionInsert(existing, msg.section, msg.content);
-  }
-  // Guard: reject writes with undefined/null content before they crash the conductor
-  if (content === undefined || content === null) {
-    return { ok: false, error: "content is required and must be a string" };
   }
   // Inject author metadata for topic files written via team_topic_write
   // P0-6: Use anchor regex instead of includes() to avoid matching inside code blocks
