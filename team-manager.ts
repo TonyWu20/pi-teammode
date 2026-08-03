@@ -122,6 +122,31 @@ export function setConductorCtx(ctx: any): void {
   conductorCtx = ctx;
 }
 
+// Round 186 (conductor 911, Alpha 252, Beta 261): the tool-list layer of the
+// complete-holds defense. In COMPLETE, team_vote is REMOVED from the agent's
+// available tools — the tool disappears from the prompt; the agent physically
+// cannot attempt the vote (the rush into round N+1). team_silent stays (the
+// correct tool for the state). In ACTIVE the tool is re-enabled. The server
+// layer (SESSION_COMPLETE rejection) catches any bypass — defense-in-depth.
+const COMPLETE_REMOVED_TOOLS = ["team_vote"];
+export function applyStateToolRestrictions(state: string): void {
+  if (!conductorApi?.getActiveTools || !conductorApi?.setActiveTools) return;
+  try {
+    const active = conductorApi.getActiveTools() as string[];
+    if (state === "complete") {
+      // Hide team_vote for the agents in the complete state.
+      conductorApi.setActiveTools(
+        active.filter((t) => !COMPLETE_REMOVED_TOOLS.includes(t)),
+      );
+    } else if (state === "active" && active.includes("team_vote") === false) {
+      // Re-enable team_vote on the conductor's reopen.
+      conductorApi.setActiveTools([...active, "team_vote"]);
+    }
+  } catch {
+    // Tool-list changes are best-effort; the server layer still rejects.
+  }
+}
+
 export function getSession(id: string): TeamSession | undefined {
   return sessions.get(id);
 }
@@ -2258,6 +2283,10 @@ function connectConductorChannel(session: TeamSession): void {
             const prevState = session.state;
             try {
               setTeamState(session, newState as TeamState);
+              // Round 186 (conductor 911, Alpha 252): the tool-list layer —
+              // complete removes team_vote, active re-enables it. Lives in
+              // the state-apply handler so it tracks the machine's state.
+              applyStateToolRestrictions(newState);
               // Round 121 (conductor 551): under Rust-primary, TS's
               // checkVerificationComplete never runs (Rust drives the
               // completion) — emit the superseding notify at the choke
