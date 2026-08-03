@@ -78,6 +78,8 @@ export const OPS = {
   SUMMARY_VERIFY: "summary_verify",
   WHITEBOARD_WRITE: "whiteboard_write",
   TOPIC_WRITE: "topic_write",
+  // Guidance 363: the machine's real-time state push op.
+  STATE: "state",
 } as const;
 
 // Round 174-178 (Alpha 210, Gamma 307): TUI toast coalescer. Every
@@ -122,24 +124,35 @@ export function setConductorCtx(ctx: any): void {
   conductorCtx = ctx;
 }
 
-// Round 186 (conductor 911, Alpha 252, Beta 261): the tool-list layer of the
-// complete-holds defense. In COMPLETE, team_vote is REMOVED from the agent's
-// available tools — the tool disappears from the prompt; the agent physically
-// cannot attempt the vote (the rush into round N+1). team_silent stays (the
-// correct tool for the state). In ACTIVE the tool is re-enabled. The server
-// layer (SESSION_COMPLETE rejection) catches any bypass — defense-in-depth.
-const COMPLETE_REMOVED_TOOLS = ["team_vote"];
+// Round 186 (conductor 911, Alpha 252, Beta 261) + guidance 390: the
+// tool-list layer of the complete-holds defense. team_vote is REMOVED from
+// the agent's available tools in EVERY state where it is not the correct
+// tool — the summary phase (converged/verifying), the ack phase
+// (awaiting_ack — team_ack_final_call is the tool), the wait
+// (waiting_for_user), and complete. The tool disappears from the prompt;
+// the agent physically cannot attempt a vote the machine would reject
+// (Gamma's 390 clue — the confused attempt during the summary write). In
+// ACTIVE the tool is re-enabled. The server layer (the typed rejection)
+// catches any bypass — defense-in-depth.
+const VOTE_BANNED_STATES = [
+  "awaiting_ack",
+  "converged",
+  "verifying",
+  "waiting_for_user",
+  "complete",
+];
+const REMOVED_TOOLS = ["team_vote"];
 export function applyStateToolRestrictions(state: string): void {
   if (!conductorApi?.getActiveTools || !conductorApi?.setActiveTools) return;
   try {
     const active = conductorApi.getActiveTools() as string[];
-    if (state === "complete") {
-      // Hide team_vote for the agents in the complete state.
+    if (VOTE_BANNED_STATES.includes(state)) {
+      // Hide team_vote in the states where it is not the correct tool.
       conductorApi.setActiveTools(
-        active.filter((t) => !COMPLETE_REMOVED_TOOLS.includes(t)),
+        active.filter((t) => !REMOVED_TOOLS.includes(t)),
       );
     } else if (state === "active" && active.includes("team_vote") === false) {
-      // Re-enable team_vote on the conductor's reopen.
+      // Re-enable team_vote in the voting phase.
       conductorApi.setActiveTools([...active, "team_vote"]);
     }
   } catch {
@@ -227,6 +240,14 @@ export async function createTeam(
 
   // Initialize whiteboard (canonical implementation in whiteboard.ts)
   initWhiteboard(session);
+
+  // The boot mark (the machine's only durable boot state): the extension
+  // writes it at EVERY start/resume with the session's TRUE state — DERIVED,
+  // never hardcoded (guidance 320). A genuinely fresh session is active/1;
+  // a pre-fix session without a mark derives its round from the legacy
+  // consensus store (a documented one-time transitional migration); an
+  // existing mark is left untouched (the machine owns it once present).
+  ensureBootMark(session);
 
   // Start write server for cross-process serialization (before spawning agents)
   startWriteServer(session); // fresh start — no --resume
@@ -1593,6 +1614,15 @@ export async function injectHumanMessage(
   session: TeamSession,
   message: string,
 ): Promise<void> {
+  // Part 3 wiring (guidance 260/271/282): under rust-primary, the MACHINE
+  // is the authority — the human's answer (user_responded — the G8 at-cap
+  // deadlock exit) and the new guidance (human_guidance — the void signal)
+  // are channel events. The machine handles them in ANY state (a reference
+  // update / a typed rejection), so emitting both is always safe.
+  if ((session as any).rustActive === true) {
+    sendRustOp(session, { op: "user_responded" });
+    sendRustOp(session, { op: "human_guidance" });
+  }
   // Clear waiting-for-user or consensus states — the user is responding
   if (
     session.state === "waiting_for_user" ||
@@ -1829,7 +1859,11 @@ export async function resumeSession(
 
   sessions.set(sessionId, session);
   startWatcher(session, ctx);
-  startWriteServer(session, { resume: true }); // restart socket server for resumed session
+  // Guidance 317/320: the boot mark is derived at EVERY resume (the
+  // machine fails loudly on a missing mark — this ensures it exists with
+  // the session's TRUE round, never a fabricated 1).
+  ensureBootMark(session);
+  startWriteServer(session); // the mark IS the resume (guidance 282)
 
   ctx.ui.setStatus(
     "teammode",
@@ -2016,11 +2050,7 @@ function findRustBinary(): string | null {
  *
  * Returns true if Rust is now the primary; false if fallback to TS.
  */
-function startRustCore(
-  session: TeamSession,
-  startTSServer: () => void,
-  opts?: { resume?: boolean },
-): boolean {
+function startRustCore(session: TeamSession, startTSServer: () => void): boolean {
   const binary = findRustBinary();
   if (!binary) {
     logError(process.cwd(), session.id, {
@@ -2057,15 +2087,17 @@ function startRustCore(
     /* no pid file */
   }
 
-  // Round 116 (conductor 525): pass the resume context explicitly. Rust
-  // must not infer start-vs-resume from state.jsonl — a derived
-  // complete/stopped would gate all votes until TS's racy reset lands.
+  // Round 116 (conductor 525) + guidance 282: the resume context is the
+  // MARK (the machine's only durable boot state — the two-state boot reads
+  // it). The stale `--resume` CLI flag was DELETED from the binary (the
+  // mark-based boot IS the resume); passing it made clap reject the spawn
+  // (code=2) and the machine never booted in production. The caller
+  // updates to the new contract.
   const args = [
     "--whiteboard-dir",
     session.whiteboardDir,
     "--socket-path",
     sockPath,
-    ...(opts?.resume ? ["--resume"] : []),
   ];
   const child = spawn(binary, args, {
     stdio: "ignore",
@@ -2083,9 +2115,30 @@ function startRustCore(
   // Distinguishes "Rust slow" from "Rust broken" — if the socket never
   // appears, TS binds BEFORE any agent connects.
   const probeDeadline = Date.now() + 3000;
+  // Guidance 286: under rust-primary the TS fallback DIES — a boot failure
+  // is a HARD STOP with a conductor-visible notify, never a silent takeover.
+  const rustBootFailed = (why: string): void => {
+    logError(process.cwd(), session.id, {
+      code: "RUST_BOOT_FAILED",
+      message: `${why} — the machine is NOT running (no TS fallback under rust-primary)`, // prettier-ignore
+      recovery: RecoveryHint.Retry,
+      context: "startRustCore",
+    });
+    if (conductorCtx) {
+      conductorCtx.ui.notify(
+        `⚠️ Rust core failed to start for ${session.id}: ${why}. The session's Rust path is visibly down — fix the spawn, then resume.`,
+        "error",
+      );
+    }
+  };
   const probe = (): void => {
     if (child.exitCode !== null) {
-      // Rust died before binding — fall back immediately
+      // Rust died before binding — under rust-primary: visible, never a
+      // silent TS fallback (the fallback made the dead machine invisible).
+      if ((session as any).rustActive === true) {
+        rustBootFailed("Rust core exited before binding the socket");
+        return;
+      }
       logError(process.cwd(), session.id, {
         code: "RUST_STARTUP_FAILED",
         message: "Rust core exited before binding socket — falling back to TS",
@@ -2132,6 +2185,11 @@ function startRustCore(
       setTimeout(probe, 100);
     } else {
       // Socket never appeared — Rust is broken, not slow
+      if ((session as any).rustActive === true) {
+        child.kill();
+        rustBootFailed("Rust core socket did not appear within 3s");
+        return;
+      }
       logError(process.cwd(), session.id, {
         code: "RUST_STARTUP_TIMEOUT",
         message: "Rust core socket did not appear within 3s — falling back to TS",
@@ -2159,10 +2217,21 @@ function startRustCore(
     }
     logError(process.cwd(), session.id, {
       code: "RUST_CORE_EXITED",
-      message: `Rust core exited (code=${code ?? "?"}, signal=${signal ?? "none"}) — TS takes over socket`,
+      message: `Rust core exited (code=${code ?? "?"}, signal=${signal ?? "none"})`, // prettier-ignore
       recovery: RecoveryHint.Retry,
       context: "startRustCore",
     });
+    // Guidance 286: under rust-primary a mid-run exit is VISIBLE (notify),
+    // never a silent "TS takes over" — the fallback dies.
+    if ((session as any).rustActive === true) {
+      if (conductorCtx) {
+        conductorCtx.ui.notify(
+          `⚠️ Rust core exited mid-run for ${session.id} (code=${code ?? "?"}) — the machine is down.`,
+          "error",
+        );
+      }
+      return;
+    }
     // No double-swap: only take over if TS isn't already serving
     if (!(session as any).writeServer) {
       try {
@@ -2178,14 +2247,14 @@ function startRustCore(
   return true;
 }
 
-function startWriteServer(session: TeamSession, opts?: { resume?: boolean }): void {
+function startWriteServer(session: TeamSession): void {
   const rustActive = (session as any).rustActive === true;
 
   // Phase 3 rewiring: if rustActive, Rust owns the socket as primary.
   if (rustActive) {
     const tookOver = startRustCore(session, () => {
       startTSWriteServer(session);
-    }, opts);
+    });
     // If startRustCore returned false (no binary), fall back immediately.
     // If true, Rust owns the socket — TS server starts only on Rust exit.
     if (!tookOver) {
@@ -2207,6 +2276,96 @@ function startWriteServer(session: TeamSession, opts?: { resume?: boolean }): vo
  * as agent:"conductor", receives NotifyConductor/UpdateWhiteboardStatus/
  * WriteInbox pushes, and applies them to the TUI + whiteboard.
  */
+/**
+ * The boot mark's state/round — DERIVED from the session's real state,
+ * never hardcoded (guidance 320): the existing mark's value if present
+ * (the machine owns it once it exists — don't touch); else the legacy
+ * state/consensus stores' last state + highest round (a DOCUMENTED one-time
+ * transitional migration for pre-fix sessions); else a genuinely fresh
+ * session is active/1 (its true state, not a fabricated default).
+ */
+function deriveMarkState(session: TeamSession): { state: string; round: number } {
+  const markPath = path.join(session.whiteboardDir, "mark.jsonl");
+  try {
+    if (fs.existsSync(markPath)) {
+      const lines = fs
+        .readFileSync(markPath, "utf-8")
+        .split("\n")
+        .filter((l) => l.trim());
+      const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
+      if (last && typeof last.state === "string" && typeof last.round === "number") {
+        return { state: last.state, round: last.round };
+      }
+    }
+  } catch {
+    /* fall through to the legacy derivation */
+  }
+  // One-time transitional migration: derive from the legacy stores.
+  let state = "active";
+  let maxRound = 1;
+  const stateJsonlPath = path.join(session.whiteboardDir, "state.jsonl");
+  try {
+    if (fs.existsSync(stateJsonlPath)) {
+      for (const l of fs.readFileSync(stateJsonlPath, "utf-8").split("\n")) {
+        try {
+          const ev = JSON.parse(l);
+          if (ev && ev.type === "state_transition" && typeof ev.to === "string") {
+            state = ev.to;
+          }
+        } catch {
+          /* skip */
+        }
+      }
+    }
+  } catch {
+    /* active */
+  }
+  const consensusPath = path.join(session.whiteboardDir, "consensus.jsonl");
+  try {
+    if (fs.existsSync(consensusPath)) {
+      for (const l of fs.readFileSync(consensusPath, "utf-8").split("\n")) {
+        try {
+          const ev = JSON.parse(l);
+          if (ev && typeof ev.round === "number") {
+            maxRound = Math.max(maxRound, ev.round);
+          }
+        } catch {
+          /* skip */
+        }
+      }
+    }
+  } catch {
+    /* round 1 */
+  }
+  return { state, round: maxRound };
+}
+
+/**
+ * Write the boot mark if absent — called at EVERY session start/resume.
+ * The machine fails loudly on a missing mark (guidance 286/320); this
+ * ensures the mark exists before the machine boots.
+ */
+function ensureBootMark(session: TeamSession): void {
+  const markPath = path.join(session.whiteboardDir, "mark.jsonl");
+  if (!fs.existsSync(markPath)) {
+    const derived = deriveMarkState(session);
+    fs.writeFileSync(markPath, JSON.stringify(derived) + "\n");
+  }
+}
+
+/**
+ * Part 3 wiring: send a machine op over the conductor channel (the
+ * extension's signal to the machine — user_responded/reopen/human_guidance
+ * and the forwarded core ops under rust-primary).
+ * Best-effort: a disconnected channel is surfaced by the connect/exit paths.
+ */
+function sendRustOp(session: TeamSession, op: Record<string, unknown>): void {
+  const sock = (session as any).conductorChannel as Socket | undefined;
+  if (sock && !sock.destroyed) {
+    sock.write(JSON.stringify(op) + "\n");
+  }
+}
+
 function connectConductorChannel(session: TeamSession): void {
   const sockPath = socketPath(session);
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2217,42 +2376,81 @@ function connectConductorChannel(session: TeamSession): void {
     let buf = "";
     sock.on("connect", () => {
       sock.write(JSON.stringify({ op: "subscribe", agent: "conductor" }) + "\n");
-      // Round 110 fix (Gamma 176): durable state resync. Socket-only state
-      // pushes are lossy — if pushes arrived while this channel was down,
-      // TS's in-memory state diverges from state.jsonl (the conductor's
-      // stuck-at-verifying report). On every (re)connect, re-derive the
-      // current state from state.jsonl and re-sync.
+      // Part 3 wiring: the machine's only durable boot state is the MARK.
+      // On a resume of a COMPLETED session the machine boots Complete and
+      // holds — the conductor's resume IS the reopen intent, so emit the
+      // reopen signal once (the machine's Complete→Active arc).
       try {
-        const sjl = path.join(session.whiteboardDir, "state.jsonl");
-        if (fs.existsSync(sjl)) {
+        const markPath = path.join(session.whiteboardDir, "mark.jsonl");
+        if (fs.existsSync(markPath)) {
           const lines = fs
-            .readFileSync(sjl, "utf-8")
+            .readFileSync(markPath, "utf-8")
             .split("\n")
             .filter((l) => l.trim());
-          let lastTo: string | null = null;
-          for (const l of lines) {
-            try {
-              const ev = JSON.parse(l);
-              if (ev && ev.type === "state_transition" && typeof ev.to === "string") {
-                lastTo = ev.to;
-              }
-            } catch {
-              /* skip corrupt line */
+          const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
+          if (last && last.state === "complete") {
+            sendRustOp(session, { op: "reopen" });
+          }
+        }
+      } catch {
+        /* corrupt/absent mark — the machine's boot handles it visibly */
+      }
+      // Round 110 fix (Gamma 176) + Part 3 wiring: durable state resync.
+      // Guidance 383: under rust-primary the resync reads the MARK — the
+      // machine's durable boot truth, the SAME source the machine boots from
+      // (complete → complete; anything else → active). The audit's last
+      // transition is a MID-SESSION record, stale across reloads (the machine
+      // boots Active from the mark while the audit still shows the pre-reload
+      // converged) — the wrong source for the boot state. The machine's
+      // real-time transition pushes (the 363 fix) cover the mid-session
+      // states; the mark covers the boot/reload. Under the TS-only path the
+      // state.jsonl derivation stands.
+      try {
+        let lastTo: string | null = null;
+        if ((session as any).rustActive === true) {
+          const markPath = path.join(session.whiteboardDir, "mark.jsonl");
+          if (fs.existsSync(markPath)) {
+            const lines = fs
+              .readFileSync(markPath, "utf-8")
+              .split("\n")
+              .filter((l) => l.trim());
+            const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
+            if (last && typeof last.state === "string") {
+              // The two-state boot: complete holds; anything else is active.
+              lastTo = last.state === "complete" ? "complete" : "active";
             }
           }
-          if (lastTo && lastTo !== session.state) {
-            try {
-              setTeamState(session, lastTo as TeamState);
-            } catch {
-              // TS table may reject (e.g. stopped→active needs user action);
-              // log for audit but don't crash the channel.
-              logError(process.cwd(), session.id, {
-                code: "CONDUCTOR_RESYNC_REJECTED",
-                message: `Resync state ${session.state} → ${lastTo} rejected by TS transition table`,
-                recovery: RecoveryHint.Correct,
-                context: "conductor_channel_resync",
-              });
+        } else {
+          const sjl = path.join(session.whiteboardDir, "state.jsonl");
+          if (fs.existsSync(sjl)) {
+            const lines = fs
+              .readFileSync(sjl, "utf-8")
+              .split("\n")
+              .filter((l) => l.trim());
+            for (const l of lines) {
+              try {
+                const ev = JSON.parse(l);
+                if (ev && ev.type === "state_transition" && typeof ev.to === "string") {
+                  lastTo = ev.to;
+                }
+              } catch {
+                /* skip corrupt line */
+              }
             }
+          }
+        }
+        if (lastTo && lastTo !== session.state) {
+          try {
+            setTeamState(session, lastTo as TeamState);
+          } catch {
+            // TS table may reject (e.g. stopped→active needs user action);
+            // log for audit but don't crash the channel.
+            logError(process.cwd(), session.id, {
+              code: "CONDUCTOR_RESYNC_REJECTED",
+              message: `Resync state ${session.state} → ${lastTo} rejected by TS transition table`,
+              recovery: RecoveryHint.Correct,
+              context: "conductor_channel_resync",
+            });
           }
         }
       } catch {
@@ -2270,6 +2468,17 @@ function connectConductorChannel(session: TeamSession): void {
         try {
           msg = JSON.parse(line);
         } catch {
+          continue;
+        }
+        // Guidance 363: the machine's REAL-TIME state push — the typed
+        // successor to the deleted "state:" prefix. The machine is the
+        // authority: session.state applies DIRECTLY (no TS-table
+        // validation — the resync could be REJECTED), the statusbar + the
+        // tool gates track the machine, and the state-driven prompts fire.
+        if (msg.op === OPS.STATE && typeof msg.to === "string") {
+          session.state = msg.to as TeamState;
+          applyStateToolRestrictions(msg.to);
+          updateWhiteboardStatus(session, msg.to);
           continue;
         }
         if (msg.op === OPS.CONDUCTOR_NOTIFY) {
@@ -2414,16 +2623,42 @@ function startTSWriteServer(session: TeamSession): void {
             }
             socket.write(JSON.stringify({ ok: true }) + "\n");
           } else if (msg.op === OPS.VOTE && msg.agent) {
-            recordVoteInternal(session, {
-              agent: msg.agent,
-              type: msg.vote,
-              timestamp: Date.now(),
-              reason: msg.reason,
-            });
-            notifyDashboard(session);
-            socket.write(JSON.stringify({ ok: true }) + "\n");
+            // Guidance 327/332/338: under rust-primary the machine is the
+            // SOLE consensus engine — a vote the TS server ever sees (a
+            // fallback leak) is FORWARDED to the machine, never recorded
+            // into the TS duplicate store. The fallback is dead under
+            // rust-primary, so this branch is the safety net, not the path.
+            if ((session as any).rustActive === true) {
+              sendRustOp(session, {
+                op: "vote",
+                agent: msg.agent,
+                vote: msg.vote,
+                reason: msg.reason ?? "",
+              });
+              socket.write(JSON.stringify({ ok: true }) + "\n");
+            } else {
+              recordVoteInternal(session, {
+                agent: msg.agent,
+                type: msg.vote,
+                timestamp: Date.now(),
+                reason: msg.reason,
+              });
+              notifyDashboard(session);
+              socket.write(JSON.stringify({ ok: true }) + "\n");
+            }
           } else if (msg.op === OPS.SUMMARY_VERIFY && msg.agent) {
-            handleSummaryVerify(session, msg, socket);
+            // Guidance 327: the same forwarding under rust-primary.
+            if ((session as any).rustActive === true) {
+              sendRustOp(session, {
+                op: "summary_verify",
+                agent: msg.agent,
+                action: msg.action,
+                comment: msg.comment ?? "",
+              });
+              socket.write(JSON.stringify({ ok: true }) + "\n");
+            } else {
+              handleSummaryVerify(session, msg, socket);
+            }
           } else {
             handleWriteOp(session, msg)
               .then((result) => socket.write(JSON.stringify(result) + "\n"))
