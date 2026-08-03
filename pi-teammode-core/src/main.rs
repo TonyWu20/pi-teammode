@@ -537,13 +537,15 @@ fn latest_guidance_mtime(state: &ServerState) -> u64 {
         if !name.contains("human-input") {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(mtime) = meta.modified() {
-                if let Ok(ms) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                    latest = latest.max(ms.as_millis() as u64);
-                }
-            }
-        }
+        // Round 175-178 (conductor 860, Alpha 224): flatten the triple
+        // nested if-let with let-else chains (error-handling structure,
+        // not parsing).
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        let Ok(ms) = mtime.duration_since(std::time::UNIX_EPOCH) else {
+            continue;
+        };
+        latest = latest.max(ms.as_millis() as u64);
     }
     latest
 }
@@ -1315,82 +1317,54 @@ fn handle_topic_write(
     // before the file exists. Directive links (VOTE:, PROPOSE:, etc.) are
     // skipped — instructions, not file refs (mirrors dashboard.ts's
     // linkRegex skip rule).
-    let content_chars: Vec<char> = content.chars().collect();
-    let mut i = 0usize;
-    while i + 1 < content_chars.len() {
-        if content_chars[i] == '[' && content_chars[i + 1] == '[' {
-            // Find the closing ]].
-            let mut j = i + 2;
-            let mut close = None;
-            while j + 1 < content_chars.len() {
-                if content_chars[j] == ']' && content_chars[j + 1] == ']' {
-                    close = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            let link: String = match close {
-                Some(c) => content_chars[i + 2..c].iter().collect(),
-                None => {
-                    // Unclosed [[ — treat the rest as the link; the
-                    // dashboard regex would capture to end-of-string too.
-                    content_chars[i + 2..].iter().collect()
-                }
-            };
-            let link_trimmed = link.trim();
-            if !link_trimmed.is_empty() {
-                let upper = link_trimmed.to_uppercase();
-                let is_directive = upper.starts_with("VOTE:")
-                    || upper.starts_with("PROPOSE:")
-                    || upper.starts_with("VERIFY:")
-                    || upper.starts_with("APPROVE_SPAWN:")
-                    || upper.starts_with("REJECT_SPAWN:");
-                if !is_directive {
-                    // Resolve: topics/<link>.md, topics/<link>, bare
-                    // <link>.md, bare <link> — plus session-root files.
-                    let mut resolved = false;
-                    let candidates: Vec<std::path::PathBuf> =
-                        if link_trimmed.starts_with("topics/") {
-                            vec![state.whiteboard_dir.join(link_trimmed)]
-                        } else {
-                            vec![
-                                state.whiteboard_dir.join("topics").join(link_trimmed),
-                                state
-                                    .whiteboard_dir
-                                    .join("topics")
-                                    .join(format!("{}.md", link_trimmed)),
-                                state.whiteboard_dir.join(link_trimmed),
-                                state
-                                    .whiteboard_dir
-                                    .join(format!("{}.md", link_trimmed)),
-                            ]
-                        };
-                    for c in &candidates {
-                        if c.exists() && is_inside(&state.whiteboard_dir, c) {
-                            resolved = true;
-                            break;
-                        }
-                    }
-                    if !resolved {
-                        return ServerResponse::error(
-                            "BROKEN_LINK",
-                            &format!(
-                                "Link \"{}\" does not resolve to an existing file. Fix or remove it before writing.",
-                                link_trimmed
-                            ),
-                            true,
-                            Some("Provide a link that resolves to an existing topic or session file."),
-                        );
-                    }
-                }
-            }
-            // Skip past the closing ]] (or end of string).
-            i = match close {
-                Some(c) => c + 2,
-                None => content_chars.len(),
-            };
+    // Round 175-178 (conductor 860, Alpha 224, Beta 245): the regex crate
+    // (ripgrep's engine) replaces the earlier hand-written char-scanner —
+    // one compiled regex, no manual scanning, no nesting.
+    let link_re = regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
+    for caps in link_re.captures_iter(content.as_str()) {
+        let link_trimmed = caps[1].trim();
+        if link_trimmed.is_empty() {
+            continue;
+        }
+        let upper = link_trimmed.to_uppercase();
+        if upper.starts_with("VOTE:")
+            || upper.starts_with("PROPOSE:")
+            || upper.starts_with("VERIFY:")
+            || upper.starts_with("APPROVE_SPAWN:")
+            || upper.starts_with("REJECT_SPAWN:")
+        {
+            continue;
+        }
+        // Resolve: topics/<link>.md, topics/<link>, bare <link>.md, bare
+        // <link> — plus session-root files.
+        let candidates: Vec<std::path::PathBuf> = if link_trimmed.starts_with("topics/") {
+            vec![state.whiteboard_dir.join(link_trimmed)]
         } else {
-            i += 1;
+            vec![
+                state.whiteboard_dir.join("topics").join(link_trimmed),
+                state
+                    .whiteboard_dir
+                    .join("topics")
+                    .join(format!("{}.md", link_trimmed)),
+                state.whiteboard_dir.join(link_trimmed),
+                state
+                    .whiteboard_dir
+                    .join(format!("{}.md", link_trimmed)),
+            ]
+        };
+        let resolved = candidates
+            .iter()
+            .any(|c| c.exists() && is_inside(&state.whiteboard_dir, c));
+        if !resolved {
+            return ServerResponse::error(
+                "BROKEN_LINK",
+                &format!(
+                    "Link \"{}\" does not resolve to an existing file. Fix or remove it before writing.",
+                    link_trimmed
+                ),
+                true,
+                Some("Provide a link that resolves to an existing topic or session file."),
+            );
         }
     }
 

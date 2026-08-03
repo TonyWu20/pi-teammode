@@ -164,3 +164,47 @@ fn ts_valid_transitions_match_rust_table() {
         );
     }
 }
+
+/// Round 175-178 (conductor 860, Alpha 224, Beta 245): the wikilink
+/// directive-skip rule must agree between Rust (item 8's write-time
+/// validator) and TS (dashboard.ts's linkRegex skip). TS and Rust can't
+/// share code — the parity test asserts the rule agreement, so a drift on
+/// EITHER side fails loudly (the shared-regex concern).
+#[test]
+fn ts_directive_skip_matches_rust() {
+    // The dashboard's skip rule (dashboard.ts:365-370):
+    //   !/^(VOTE:|PROPOSE:|VERIFY:|APPROVE_SPAWN:|REJECT_SPAWN:)/i.test(link)
+    // The Rust validator's skip rule (main.rs, item 8): uppercase-prefix
+    // starts_with on the same five directives.
+    let ts_path = project_root().join("dashboard.ts");
+    let src = std::fs::read_to_string(&ts_path)
+        .unwrap_or_else(|e| panic!("Cannot read {}: {}", ts_path.display(), e));
+    let has_ts_rule = src.contains("VOTE:") && src.contains("PROPOSE:")
+        && src.contains("VERIFY:") && src.contains("APPROVE_SPAWN:")
+        && src.contains("REJECT_SPAWN:");
+    assert!(
+        has_ts_rule,
+        "dashboard.ts must contain the five directive prefixes (VOTE:/PROPOSE:/VERIFY:/APPROVE_SPAWN:/REJECT_SPAWN:) in its linkRegex skip rule"
+    );
+
+    // The Rust side (main.rs): the same five, uppercase-prefix matched.
+    let rust_path = project_root()
+        .join("pi-teammode-core")
+        .join("src")
+        .join("main.rs");
+    let rust_src = std::fs::read_to_string(&rust_path)
+        .unwrap_or_else(|e| panic!("Cannot read {}: {}", rust_path.display(), e));
+    // Locate the item-8 wikilink validator's directive-skip chain (the
+    // uppercase starts_with block after the link_re captures_iter loop).
+    let anchor = rust_src
+        .find("upper.starts_with(\"VOTE:\")")
+        .expect("main.rs must contain the directive-skip uppercase chain (upper.starts_with(\"VOTE:\"))");
+    let rust_block = &rust_src[anchor..anchor + 400];
+    for d in ["VOTE:", "PROPOSE:", "VERIFY:", "APPROVE_SPAWN:", "REJECT_SPAWN:"] {
+        assert!(
+            rust_block.contains(d),
+            "main.rs directive-skip must contain '{}'",
+            d
+        );
+    }
+}

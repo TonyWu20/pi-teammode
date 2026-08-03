@@ -65,6 +65,21 @@ var sessions = new Map<string, TeamSession>();
 var conductorApi: any = null; // stored reference for watcher notifications
 var conductorCtx: any = null; // stored reference for status updates
 
+// Round 175-178 (conductor 860, Alpha 224, Beta 245): typed socket-op
+// constants — single source of truth for the wire protocol ops. Replaces
+// the scattered raw string literals (the fragile-string class: a typo or
+// drift silently missed the dispatch branch).
+export const OPS = {
+  CONDUCTOR_NOTIFY: "conductor_notify",
+  INBOX_WRITE: "inbox_write",
+  SUBSCRIBE: "subscribe",
+  NOTIFY: "notify",
+  VOTE: "vote",
+  SUMMARY_VERIFY: "summary_verify",
+  WHITEBOARD_WRITE: "whiteboard_write",
+  TOPIC_WRITE: "topic_write",
+} as const;
+
 // Round 174-178 (Alpha 210, Gamma 307): TUI toast coalescer. Every
 // conductor_notify message became a ui.notify toast with no dedup/throttle
 // — at high round frequency the toast stream saturated the render loop and
@@ -2232,7 +2247,7 @@ function connectConductorChannel(session: TeamSession): void {
         } catch {
           continue;
         }
-        if (msg.op === "conductor_notify") {
+        if (msg.op === OPS.CONDUCTOR_NOTIFY) {
           const message = String(msg.message ?? "");
           // State directive (state:new_state) → apply; status: → status bar; else TUI notify
           if (message.startsWith("state:")) {
@@ -2279,7 +2294,7 @@ function connectConductorChannel(session: TeamSession): void {
             // 1s window + identical-message dedup (see coalescedToast).
             coalescedToast(message);
           }
-        } else if (msg.op === "inbox_write") {
+        } else if (msg.op === OPS.INBOX_WRITE) {
           // Rust asked TS to deliver an inbox message
           writeInbox(session, msg.to, {
             from: "conductor",
@@ -2334,7 +2349,7 @@ function startTSWriteServer(session: TeamSession): void {
         buf = buf.slice(nl + 1);
         try {
           const msg = JSON.parse(line);
-          if (msg.op === "subscribe") {
+          if (msg.op === OPS.SUBSCRIBE) {
             // Phase 2: reject duplicate subscriptions (first-subscriber-wins)
             if (agentSockets.has(msg.agent)) {
               socket.write(
@@ -2349,7 +2364,7 @@ function startTSWriteServer(session: TeamSession): void {
             subscribedAgent = msg.agent;
             agentSockets.set(msg.agent, socket);
             socket.write(JSON.stringify({ ok: true }) + "\n");
-          } else if (msg.op === "notify") {
+          } else if (msg.op === OPS.NOTIFY) {
             // Forward notification to target agent's subscribed socket
             const targetSock = agentSockets.get(msg.agent);
             if (targetSock && !targetSock.destroyed) {
@@ -2369,7 +2384,7 @@ function startTSWriteServer(session: TeamSession): void {
               }
             }
             socket.write(JSON.stringify({ ok: true }) + "\n");
-          } else if (msg.op === "vote" && msg.agent) {
+          } else if (msg.op === OPS.VOTE && msg.agent) {
             recordVoteInternal(session, {
               agent: msg.agent,
               type: msg.vote,
@@ -2378,7 +2393,7 @@ function startTSWriteServer(session: TeamSession): void {
             });
             notifyDashboard(session);
             socket.write(JSON.stringify({ ok: true }) + "\n");
-          } else if (msg.op === "summary_verify" && msg.agent) {
+          } else if (msg.op === OPS.SUMMARY_VERIFY && msg.agent) {
             handleSummaryVerify(session, msg, socket);
           } else {
             handleWriteOp(session, msg)
@@ -2555,7 +2570,7 @@ async function handleWriteOp(session: TeamSession, msg: any): Promise<object> {
     return { ok: false, error: "Path outside session directory" };
   }
   let content = msg.content;
-  if (msg.op === "whiteboard_write" && msg.section) {
+  if (msg.op === OPS.WHITEBOARD_WRITE && msg.section) {
     const existing = fs.existsSync(target)
       ? fs.readFileSync(target, "utf-8")
       : "";
@@ -2568,7 +2583,7 @@ async function handleWriteOp(session: TeamSession, msg: any): Promise<object> {
   // Inject author metadata for topic files written via team_topic_write
   // P0-6: Use anchor regex instead of includes() to avoid matching inside code blocks
   if (
-    msg.op === "topic_write" &&
+    msg.op === OPS.TOPIC_WRITE &&
     msg.agent &&
     !/^\*\*Author\*\*:/m.test(content)
   ) {
@@ -2576,7 +2591,7 @@ async function handleWriteOp(session: TeamSession, msg: any): Promise<object> {
   }
   // P0-7: Deterministic Links generation from replyTo parameter
   if (
-    msg.op === "topic_write" &&
+    msg.op === OPS.TOPIC_WRITE &&
     typeof msg.replyTo === "string" &&
     msg.replyTo.length > 0
   ) {
