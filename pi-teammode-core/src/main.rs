@@ -1273,6 +1273,43 @@ impl LinkDirective {
     }
 }
 
+/// A topic-file reference — a PathBuf-wrapped newtype.
+/// Round 175-178 (conductor 879, Alpha 232, Beta 249): the File subject
+/// has clear intent as a file — a bare String is the wrong type. The
+/// intent (a file in the session dir) lives in the TYPE; resolution is
+/// native (Deref to &Path) and encapsulated (the candidate list lives in
+/// the newtype, not the handler).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget(pub std::path::PathBuf);
+
+impl std::ops::Deref for LinkTarget {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl LinkTarget {
+    /// Resolve against the session dir; Some if any candidate exists inside
+    /// it. Candidates: topics/<t>.md, topics/<t>, <t>.md, <t>.
+    pub fn resolve(&self, whiteboard_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let s = self.0.to_string_lossy();
+        let candidates: Vec<std::path::PathBuf> = if s.starts_with("topics/") {
+            vec![whiteboard_dir.join(&self.0)]
+        } else {
+            vec![
+                whiteboard_dir.join("topics").join(&self.0),
+                whiteboard_dir.join("topics").join(format!("{}.md", s)),
+                whiteboard_dir.join(&self.0),
+                whiteboard_dir.join(format!("{}.md", s)),
+            ]
+        };
+        candidates
+            .into_iter()
+            .find(|c| c.exists() && is_inside(whiteboard_dir, c))
+    }
+}
+
 /// A wikilink extracted from topic content, classified at extraction time.
 /// The directive-vs-file distinction is a TYPE, not a bool — the caller
 /// cannot forget to check it (match is exhaustive).
@@ -1281,7 +1318,7 @@ pub enum Wikilink {
     /// An instruction link (VOTE:, PROPOSE:, etc.) — not a file reference.
     Directive(LinkDirective),
     /// A file reference to resolve against the session directory.
-    File { target: String },
+    File { target: LinkTarget },
 }
 
 /// Extract and classify every [[...]] wikilink in the content.
@@ -1299,7 +1336,9 @@ fn extract_wikilinks(content: &str) -> Vec<Wikilink> {
             }
             match LinkDirective::parse(&raw) {
                 Some(d) => Some(Wikilink::Directive(d)),
-                None => Some(Wikilink::File { target: raw }),
+                None => Some(Wikilink::File {
+                    target: LinkTarget(std::path::PathBuf::from(raw)),
+                }),
             }
         })
         .collect()
@@ -1382,36 +1421,18 @@ fn handle_topic_write(
     // not file refs (the LinkDirective enum is the canonical rule; the
     // dashboard parity test asserts agreement).
     for link in extract_wikilinks(&content) {
-        let Wikilink::File { target: link_trimmed } = link else {
+        let Wikilink::File { target } = link else {
             // Directive — an instruction, not a file reference.
             continue;
         };
-        // Resolve: topics/<link>.md, topics/<link>, bare <link>.md, bare
-        // <link> — plus session-root files.
-        let candidates: Vec<std::path::PathBuf> = if link_trimmed.starts_with("topics/") {
-            vec![state.whiteboard_dir.join(&link_trimmed)]
-        } else {
-            vec![
-                state.whiteboard_dir.join("topics").join(&link_trimmed),
-                state
-                    .whiteboard_dir
-                    .join("topics")
-                    .join(format!("{}.md", link_trimmed)),
-                state.whiteboard_dir.join(&link_trimmed),
-                state
-                    .whiteboard_dir
-                    .join(format!("{}.md", link_trimmed)),
-            ]
-        };
-        let resolved = candidates
-            .iter()
-            .any(|c| c.exists() && is_inside(&state.whiteboard_dir, c));
-        if !resolved {
+        // Round 175-178 (conductor 879): the resolution lives in the
+        // LinkTarget newtype — the handler just calls it.
+        if target.resolve(&state.whiteboard_dir).is_none() {
             return ServerResponse::error(
                 "BROKEN_LINK",
                 &format!(
                     "Link \"{}\" does not resolve to an existing file. Fix or remove it before writing.",
-                    link_trimmed
+                    target.to_string_lossy()
                 ),
                 true,
                 Some("Provide a link that resolves to an existing topic or session file."),
