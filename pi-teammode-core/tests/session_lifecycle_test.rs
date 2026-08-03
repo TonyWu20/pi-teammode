@@ -1035,3 +1035,59 @@ fn no_awaiting_ack_without_final_call() {
         state
     );
 }
+
+/// Oracle 19 (round 174-178, conductor 832, Alpha 215/Beta 240/Gamma 311-313):
+/// write-time wikilink validation — a topic write containing a dangling
+/// [[link]] must be REJECTED with BROKEN_LINK; a valid link succeeds. This
+/// makes the "if written" / dangling-link class impossible (was: failed only
+/// at dashboard render time — the recurring normalizeRepliesTo stderr error).
+#[test]
+fn topic_write_rejects_dangling_wikilink() {
+    let session = LifecycleTest::start();
+    // Pre-create a valid topic so a [[link]] to it resolves.
+    std::fs::create_dir_all(session.dir.path().join("topics")).unwrap();
+    std::fs::write(
+        session.dir.path().join("topics").join("001-valid.md"),
+        "**Author**: Alpha\n\nValid target.\n",
+    )
+    .unwrap();
+
+    let mut alpha = session.connect();
+    let resp = session.send(&mut alpha, r#"{"op":"subscribe","agent":"Alpha"}"#);
+    assert!(resp["ok"].as_bool().unwrap());
+
+    // A dangling link must be rejected at write time.
+    let resp = session.send(
+        &mut alpha,
+        r#"{"op":"topic_write","path":"topics/002-dangling.md","agent":"Alpha","content":"**Author**: Alpha\n\nSee [[topics/999-never-written.md]] for context.\n"}"#,
+    );
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "Topic write with a dangling link must be rejected"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "BROKEN_LINK",
+        "Rejection must carry the BROKEN_LINK code"
+    );
+
+    // A valid link resolves — write succeeds.
+    let resp = session.send(
+        &mut alpha,
+        r#"{"op":"topic_write","path":"topics/003-good.md","agent":"Alpha","content":"**Author**: Alpha\n\nSee [[001-valid]] for context.\n"}"#,
+    );
+    assert!(
+        resp["ok"].as_bool().unwrap(),
+        "Topic write with a resolvable link must succeed"
+    );
+    assert!(
+        session.dir.path().join("topics").join("003-good.md").exists(),
+        "003-good.md must exist after the successful write"
+    );
+
+    // The dangling write must NOT have landed on disk.
+    assert!(
+        !session.dir.path().join("topics").join("002-dangling.md").exists(),
+        "002-dangling.md must NOT exist — the write was rejected"
+    );
+}

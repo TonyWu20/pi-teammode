@@ -1306,6 +1306,94 @@ fn handle_topic_write(
         }
     }
 
+    // Round 174-178 (conductor 832, Alpha 215, Beta 240, Gamma 311-313):
+    // write-time wikilink validation. Every [[link]] in the content must
+    // resolve to an existing file — the dangling-link class ("if written"
+    // placeholders) previously passed through and failed only at dashboard
+    // render time (the recurring normalizeRepliesTo stderr error). Error
+    // immediately on the first unresolvable link so the agent fixes it
+    // before the file exists. Directive links (VOTE:, PROPOSE:, etc.) are
+    // skipped — instructions, not file refs (mirrors dashboard.ts's
+    // linkRegex skip rule).
+    let content_chars: Vec<char> = content.chars().collect();
+    let mut i = 0usize;
+    while i + 1 < content_chars.len() {
+        if content_chars[i] == '[' && content_chars[i + 1] == '[' {
+            // Find the closing ]].
+            let mut j = i + 2;
+            let mut close = None;
+            while j + 1 < content_chars.len() {
+                if content_chars[j] == ']' && content_chars[j + 1] == ']' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            let link: String = match close {
+                Some(c) => content_chars[i + 2..c].iter().collect(),
+                None => {
+                    // Unclosed [[ — treat the rest as the link; the
+                    // dashboard regex would capture to end-of-string too.
+                    content_chars[i + 2..].iter().collect()
+                }
+            };
+            let link_trimmed = link.trim();
+            if !link_trimmed.is_empty() {
+                let upper = link_trimmed.to_uppercase();
+                let is_directive = upper.starts_with("VOTE:")
+                    || upper.starts_with("PROPOSE:")
+                    || upper.starts_with("VERIFY:")
+                    || upper.starts_with("APPROVE_SPAWN:")
+                    || upper.starts_with("REJECT_SPAWN:");
+                if !is_directive {
+                    // Resolve: topics/<link>.md, topics/<link>, bare
+                    // <link>.md, bare <link> — plus session-root files.
+                    let mut resolved = false;
+                    let candidates: Vec<std::path::PathBuf> =
+                        if link_trimmed.starts_with("topics/") {
+                            vec![state.whiteboard_dir.join(link_trimmed)]
+                        } else {
+                            vec![
+                                state.whiteboard_dir.join("topics").join(link_trimmed),
+                                state
+                                    .whiteboard_dir
+                                    .join("topics")
+                                    .join(format!("{}.md", link_trimmed)),
+                                state.whiteboard_dir.join(link_trimmed),
+                                state
+                                    .whiteboard_dir
+                                    .join(format!("{}.md", link_trimmed)),
+                            ]
+                        };
+                    for c in &candidates {
+                        if c.exists() && is_inside(&state.whiteboard_dir, c) {
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    if !resolved {
+                        return ServerResponse::error(
+                            "BROKEN_LINK",
+                            &format!(
+                                "Link \"{}\" does not resolve to an existing file. Fix or remove it before writing.",
+                                link_trimmed
+                            ),
+                            true,
+                            Some("Provide a link that resolves to an existing topic or session file."),
+                        );
+                    }
+                }
+            }
+            // Skip past the closing ]] (or end of string).
+            i = match close {
+                Some(c) => c + 2,
+                None => content_chars.len(),
+            };
+        } else {
+            i += 1;
+        }
+    }
+
     if let Err(e) = atomic_write(&target, &content) {
         state.log_team_error(&TeamError::Io(e), Some(agent), Some("topic_write"));
         return ServerResponse::error("IO_ERROR", "Cannot write topic file", false, None);
