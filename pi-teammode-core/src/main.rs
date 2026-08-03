@@ -1241,6 +1241,70 @@ fn regex_replace_status(current: &str, content: &str) -> String {
     }
 }
 
+/// The recognized directive prefixes in [[links]] — typed, not string-compared.
+/// Round 175-178 (conductor 871, Beta 247, Alpha 229): consistent with the
+/// session's typed discipline (AgentName, StateName newtypes — rounds
+/// 050-051). A typo in a directive name is a compile error, not a silent
+/// miss; the PREFIXES table is the single source of truth for the rule
+/// (the dashboard parity test asserts agreement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkDirective {
+    Vote,
+    Propose,
+    Verify,
+    ApproveSpawn,
+    RejectSpawn,
+}
+
+impl LinkDirective {
+    /// Parse a link into a directive if it starts with a recognized prefix.
+    pub fn parse(link: &str) -> Option<LinkDirective> {
+        let upper = link.trim().to_uppercase();
+        const PREFIXES: &[(&str, LinkDirective)] = &[
+            ("VOTE:", LinkDirective::Vote),
+            ("PROPOSE:", LinkDirective::Propose),
+            ("VERIFY:", LinkDirective::Verify),
+            ("APPROVE_SPAWN:", LinkDirective::ApproveSpawn),
+            ("REJECT_SPAWN:", LinkDirective::RejectSpawn),
+        ];
+        PREFIXES
+            .iter()
+            .find_map(|(p, d)| upper.starts_with(p).then_some(*d))
+    }
+}
+
+/// A wikilink extracted from topic content, classified at extraction time.
+/// The directive-vs-file distinction is a TYPE, not a bool — the caller
+/// cannot forget to check it (match is exhaustive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wikilink {
+    /// An instruction link (VOTE:, PROPOSE:, etc.) — not a file reference.
+    Directive(LinkDirective),
+    /// A file reference to resolve against the session directory.
+    File { target: String },
+}
+
+/// Extract and classify every [[...]] wikilink in the content.
+/// Round 175-178 (conductor 869, Alpha 227): a NAMED function — not ad-hoc
+/// inline — for debug location, encapsulation, and reuse (any future link
+/// consumer calls this; one source of truth for the extraction rule).
+fn extract_wikilinks(content: &str) -> Vec<Wikilink> {
+    let link_re = regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
+    link_re
+        .captures_iter(content)
+        .filter_map(|caps| {
+            let raw = caps[1].trim().to_string();
+            if raw.is_empty() {
+                return None;
+            }
+            match LinkDirective::parse(&raw) {
+                Some(d) => Some(Wikilink::Directive(d)),
+                None => Some(Wikilink::File { target: raw }),
+            }
+        })
+        .collect()
+}
+
 /// Phase 2.5: topic_write — path guard + author injection + replyTo Links + atomic write.
 /// Ports handleWriteOp topic branch (team-manager.ts:1985-2040).
 fn handle_topic_write(
@@ -1314,39 +1378,26 @@ fn handle_topic_write(
     // placeholders) previously passed through and failed only at dashboard
     // render time (the recurring normalizeRepliesTo stderr error). Error
     // immediately on the first unresolvable link so the agent fixes it
-    // before the file exists. Directive links (VOTE:, PROPOSE:, etc.) are
-    // skipped — instructions, not file refs (mirrors dashboard.ts's
-    // linkRegex skip rule).
-    // Round 175-178 (conductor 860, Alpha 224, Beta 245): the regex crate
-    // (ripgrep's engine) replaces the earlier hand-written char-scanner —
-    // one compiled regex, no manual scanning, no nesting.
-    let link_re = regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
-    for caps in link_re.captures_iter(content.as_str()) {
-        let link_trimmed = caps[1].trim();
-        if link_trimmed.is_empty() {
+    // before the file exists. Directive links are skipped — instructions,
+    // not file refs (the LinkDirective enum is the canonical rule; the
+    // dashboard parity test asserts agreement).
+    for link in extract_wikilinks(&content) {
+        let Wikilink::File { target: link_trimmed } = link else {
+            // Directive — an instruction, not a file reference.
             continue;
-        }
-        let upper = link_trimmed.to_uppercase();
-        if upper.starts_with("VOTE:")
-            || upper.starts_with("PROPOSE:")
-            || upper.starts_with("VERIFY:")
-            || upper.starts_with("APPROVE_SPAWN:")
-            || upper.starts_with("REJECT_SPAWN:")
-        {
-            continue;
-        }
+        };
         // Resolve: topics/<link>.md, topics/<link>, bare <link>.md, bare
         // <link> — plus session-root files.
         let candidates: Vec<std::path::PathBuf> = if link_trimmed.starts_with("topics/") {
-            vec![state.whiteboard_dir.join(link_trimmed)]
+            vec![state.whiteboard_dir.join(&link_trimmed)]
         } else {
             vec![
-                state.whiteboard_dir.join("topics").join(link_trimmed),
+                state.whiteboard_dir.join("topics").join(&link_trimmed),
                 state
                     .whiteboard_dir
                     .join("topics")
                     .join(format!("{}.md", link_trimmed)),
-                state.whiteboard_dir.join(link_trimmed),
+                state.whiteboard_dir.join(&link_trimmed),
                 state
                     .whiteboard_dir
                     .join(format!("{}.md", link_trimmed)),

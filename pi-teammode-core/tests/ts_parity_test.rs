@@ -194,16 +194,16 @@ fn ts_directive_skip_matches_rust() {
         .join("main.rs");
     let rust_src = std::fs::read_to_string(&rust_path)
         .unwrap_or_else(|e| panic!("Cannot read {}: {}", rust_path.display(), e));
-    // Locate the item-8 wikilink validator's directive-skip chain (the
-    // uppercase starts_with block after the link_re captures_iter loop).
+    // Locate the LinkDirective PREFIXES table (the canonical directive
+    // rule — main.rs, round 175-178 conductor 871).
     let anchor = rust_src
-        .find("upper.starts_with(\"VOTE:\")")
-        .expect("main.rs must contain the directive-skip uppercase chain (upper.starts_with(\"VOTE:\"))");
+        .find("const PREFIXES")
+        .expect("main.rs must contain the LinkDirective PREFIXES table (const PREFIXES)");
     let rust_block = &rust_src[anchor..anchor + 400];
     for d in ["VOTE:", "PROPOSE:", "VERIFY:", "APPROVE_SPAWN:", "REJECT_SPAWN:"] {
         assert!(
             rust_block.contains(d),
-            "main.rs directive-skip must contain '{}'",
+            "main.rs LinkDirective PREFIXES must contain '{}'",
             d
         );
     }
