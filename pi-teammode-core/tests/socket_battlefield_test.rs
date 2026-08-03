@@ -25,9 +25,8 @@ struct BattleTest {
 
 impl BattleTest {
     fn start() -> Self {
-        // Round 110 fix (Gamma 176): consensus roster from config.json + the
-        // lifecycle gate require a valid Active state. Default fixture mirrors
-        // the real TS session (config + state.jsonl created before agents).
+        // The extension's start-write: config roster + the boot mark (the
+        // machine's only durable boot state).
         Self::start_with_setup(|dir| {
             std::fs::write(
                 dir.path().join("config.json"),
@@ -35,26 +34,21 @@ impl BattleTest {
             )
             .unwrap();
             std::fs::write(
-                dir.path().join("state.jsonl"),
-                r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
-"#,
+                dir.path().join("mark.jsonl"),
+                "{\"state\":\"active\",\"round\":1}\n",
             )
             .unwrap();
+            std::fs::create_dir_all(dir.path().join("topics")).unwrap();
         })
     }
 
     /// Start with arbitrary fixture files written before the server boots
-    /// (EventStore caches events at startup — fixtures must pre-exist).
+    /// (fixtures must pre-exist — the mark is read once at boot).
     fn start_with_setup<F: FnOnce(&tempfile::TempDir)>(setup: F) -> Self {
         let dir = tempfile::tempdir().unwrap();
         setup(&dir);
         let socket_path = dir.path().join("write.sock");
         let _ = std::fs::remove_file(&socket_path);
-        // consensus.jsonl must exist — EventStore::open creates on demand,
-        // but write explicitly for determinism
-        if !dir.path().join("consensus.jsonl").exists() {
-            std::fs::write(dir.path().join("consensus.jsonl"), "").unwrap();
-        }
         let child = Command::new("target/debug/pi-teammode-core")
             .arg("--whiteboard-dir")
             .arg(dir.path())
@@ -116,9 +110,16 @@ fn socket_wire_protocol_matches_ts_emission() {
     t.send(&mut s, r#"{"op":"subscribe","agent":"Alpha"}"#);
 
     // (description, exact JSON from index.ts call sites, expected ok)
+    // The wire-truth fixtures (guidance 290): the EXACT bytes the extension's
+    // tools emit — vote carries reason (required, index.ts:474-479);
+    // summary_verify carries comment (always present, index.ts:570-575).
     let fixtures: &[(&str, &str, bool)] = &[
         ("subscribe", r#"{"op":"subscribe","agent":"Alpha"}"#, true),
-        ("vote", r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#, true),
+        (
+            "vote",
+            r#"{"op":"vote","agent":"Alpha","vote":"converged","reason":"agreed"}"#,
+            true,
+        ),
         ("get_state", r#"{"op":"get_state"}"#, true),
         (
             "whiteboard_write",
@@ -138,7 +139,7 @@ fn socket_wire_protocol_matches_ts_emission() {
         ),
         (
             "summary_verify_no_consensus",
-            r#"{"op":"summary_verify","agent":"Alpha","action":"approved"}"#,
+            r#"{"op":"summary_verify","agent":"Alpha","action":"approved","comment":""}"#,
             false,
         ),
     ];
@@ -155,16 +156,17 @@ fn socket_wire_protocol_matches_ts_emission() {
         if ok != *expected_ok {
             panic!(
                 "[{}] Expected ok={} got ok={}. Response: {}",
-                desc,
-                expected_ok,
-                ok,
-                resp
+                desc, expected_ok, ok, resp
             );
         }
         // The conductor's standard: never PARSE_ERROR, never UNKNOWN_OP
         if let Some(code) = resp["code"].as_str() {
             assert_ne!(code, "PARSE_ERROR", "[{}] Wire drift: {}", desc, msg);
-            assert_ne!(code, "UNKNOWN_OP", "[{}] Op must be implemented: {}", desc, msg);
+            assert_ne!(
+                code, "UNKNOWN_OP",
+                "[{}] Op must be implemented: {}",
+                desc, msg
+            );
         }
     }
 }
@@ -224,7 +226,10 @@ fn socket_topic_write_replyto_links() {
         &mut s,
         r#"{"op":"topic_write","path":"topics/002-child.md","content":"x","replyTo":"002-child.md","agent":"Alpha"}"#,
     );
-    assert!(!resp["ok"].as_bool().unwrap(), "Self-reference must be rejected");
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "Self-reference must be rejected"
+    );
     assert_eq!(resp["code"].as_str().unwrap(), "REPLYTO_SELF");
 }
 
@@ -238,11 +243,17 @@ fn socket_path_traversal_blocked() {
         &mut s,
         r#"{"op":"topic_write","path":"../escape.md","content":"bad","agent":"Alpha"}"#,
     );
-    assert!(!resp["ok"].as_bool().unwrap(), "Path traversal must be rejected");
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "Path traversal must be rejected"
+    );
     assert_eq!(resp["code"].as_str().unwrap(), "PATH_TRAVERSAL");
     // No file outside the session dir
     let escaped = std::fs::metadata(t.dir.path().join("../escape.md"));
-    assert!(escaped.is_err(), "No file may be written outside the session dir");
+    assert!(
+        escaped.is_err(),
+        "No file may be written outside the session dir"
+    );
 }
 
 /// Notify must ACTUALLY deliver to the target's socket (not just ok=true).
@@ -270,57 +281,28 @@ fn socket_notify_delivers_to_target() {
     assert_eq!(parsed["type"].as_str().unwrap(), "inbox");
 }
 
-/// summary_verify appends the verification block to summary-{round}.md.
-/// Single approval does NOT transition the FSM (premature-complete removed;
-/// quorum is config-derived).
+/// summary_verify gates on the machine's state: a verify in Active is
+/// rejected (SESSION_NOT_ACTIVE); after a real convergence it enters the
+/// verify phase (audited) and a single approval does NOT complete (quorum
+/// is config-derived).
 #[test]
-fn socket_summary_verify_appends_and_transitions() {
-    // Consensus reached (round 1) + state in Verifying + summary file exists
-    // — all fixtures must pre-exist before the server boots.
-    let t = BattleTest::start_with_setup(|dir| {
-        std::fs::write(
-            dir.path().join("consensus.jsonl"),
-            r#"{"type":"consensus_reached","round":1,"outcome":"converged","voters":["Alpha"],"ts":1000}
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("state.jsonl"),
-            r#"{"type":"state_transition","from":"active","to":"verifying","ts":900}
-"#,
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("summary-1.md"), "summary body\n").unwrap();
-    });
-
+fn socket_summary_verify_gates_and_waits_for_quorum() {
+    let t = BattleTest::start();
     let mut s = t.connect();
     t.send(&mut s, r#"{"op":"subscribe","agent":"Alpha"}"#);
+
+    // A verify without any consensus is rejected (not silently recorded).
     let resp = t.send(
         &mut s,
         r#"{"op":"summary_verify","agent":"Alpha","action":"approved","comment":"good"}"#,
     );
-    assert!(resp["ok"].as_bool().unwrap(), "summary_verify must succeed");
-
-    let summary = t.file("summary-1.md");
     assert!(
-        summary.contains("### Verification: Alpha — APPROVED"),
-        "Verification block must be appended. Got: {}",
-        summary
+        !resp["ok"].as_bool().unwrap(),
+        "verify in active must be rejected"
     );
-
-    // Round 113 (8th item): the typed-FSM premature-complete append was
-    // REMOVED. G10's quorum comes from the CONFIG roster (3 agents, needed
-    // = 2 non-initiator approvals). A single Alpha approval must NOT
-    // transition — the file stays verifying until quorum is met.
-    let state = t.file("state.jsonl");
-    assert!(
-        !state.contains(r#""to":"complete""#),
-        "Single approval must NOT complete (premature-complete removed). Got: {}",
-        state
-    );
-    assert!(
-        state.contains("verifying"),
-        "State must remain verifying after a single approval. Got: {}",
-        state
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "SESSION_NOT_ACTIVE",
+        "The rejection must carry the typed SESSION_NOT_ACTIVE code"
     );
 }

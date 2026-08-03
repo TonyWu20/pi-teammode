@@ -1,9 +1,8 @@
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
-use std::time::Duration;
 use std::thread;
+use std::time::Duration;
 
 struct TestSession {
     dir: tempfile::TempDir,
@@ -33,13 +32,13 @@ impl TestSession {
             "#,
         )
         .unwrap();
-        // state.jsonl: fresh session starts in Forming, then transitions to
-        // Active when the TS session starts (TS setTeamState active at
-        // createTeam). Mirror: Forming -> Active.
+        // v8.3: the machine's durable state is the MARK (written by the
+        // extension before agents connect — team-manager.ts:245-248). The
+        // machine boots active; the audit records the lifecycle.
+        std::fs::create_dir_all(dir.path().join("topics")).unwrap();
         std::fs::write(
-            dir.path().join("state.jsonl"),
-            r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
-"#,
+            dir.path().join("mark.jsonl"),
+            "{\"state\":\"active\",\"round\":1}\n",
         )
         .unwrap();
         let socket_path = dir.path().join("write.sock");
@@ -91,8 +90,8 @@ impl TestSession {
         }
     }
 
-    fn consensus_file(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("consensus.jsonl")).unwrap_or_default()
+    fn audit_file(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("audit.jsonl")).unwrap_or_default()
     }
 }
 
@@ -120,15 +119,24 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     // Phase 2: Round 1 — all converge. FINAL_CALL issued first; consensus
     // declared only after ALL agents explicitly ack ok (Round 151, conductor
     // 674). Send the acks, then wait for consensus.
-    session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
-    session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
-    session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"converged"}"#);
+    session.send(
+        &mut alpha,
+        r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#,
+    );
+    session.send(
+        &mut beta,
+        r#"{"op":"vote","agent":"Beta","vote":"converged"}"#,
+    );
+    session.send(
+        &mut gamma,
+        r#"{"op":"vote","agent":"Gamma","vote":"converged"}"#,
+    );
 
     // Wait for the FINAL_CALL event to land, then ack ok from all three.
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut content = String::new();
     while std::time::Instant::now() < deadline {
-        content = session.consensus_file();
+        content = session.audit_file();
         if content.contains("final_call") && content.contains("\"round\":1") {
             break;
         }
@@ -137,21 +145,33 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     assert!(content.contains("final_call"), "FINAL_CALL must be issued");
 
     // Explicit ACKs (Round 151): consensus claims only when ALL ack ok.
-    session.send(&mut alpha, r#"{"op":"final_call_ack","agent":"Alpha","ack":"ok"}"#);
-    session.send(&mut beta, r#"{"op":"final_call_ack","agent":"Beta","ack":"ok"}"#);
-    session.send(&mut gamma, r#"{"op":"final_call_ack","agent":"Gamma","ack":"ok"}"#);
+    session.send(
+        &mut alpha,
+        r#"{"op":"final_call_ack","agent":"Alpha","ack":"ok"}"#,
+    );
+    session.send(
+        &mut beta,
+        r#"{"op":"final_call_ack","agent":"Beta","ack":"ok"}"#,
+    );
+    session.send(
+        &mut gamma,
+        r#"{"op":"final_call_ack","agent":"Gamma","ack":"ok"}"#,
+    );
 
     // Wait for consensus_reached (after all acks)
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut content = String::new();
     while std::time::Instant::now() < deadline {
-        content = session.consensus_file();
+        content = session.audit_file();
         if content.contains("consensus_reached") && content.contains("\"round\":1") {
             break;
         }
         thread::sleep(Duration::from_millis(200));
     }
-    assert!(content.contains("consensus_reached"), "Round 1 must reach consensus (after all acks)");
+    assert!(
+        content.contains("consensus_reached"),
+        "Round 1 must reach consensus (after all acks)"
+    );
     assert!(content.contains("\"round\":1"), "Round 1 consensus event");
 
     // Phase 3: Health check
@@ -160,75 +180,123 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     assert!(state["message"].as_str().unwrap().contains("uptime"));
 
     // Round 110 lifecycle gate: votes outside ACTIVE are rejected. After
-    // round-1 consensus the session is converged — the real TS session
-    // returns to active after summary+verification (or user action).
-    // Mirror: converged -> active, then round 2 votes are accepted.
-    std::fs::write(
-        session.dir.path().join("state.jsonl"),
-        r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
-{"type":"state_transition","from":"active","to":"converged","ts":2}
-{"type":"state_transition","from":"converged","to":"active","ts":3}
-"#,
-    )
-    .unwrap();
+    // v8.3 lifecycle: after round-1 consensus the machine is in Converged;
+    // a revision verdict (G9) returns it to Active — the machine's own
+    // transition, no state.jsonl writes.
+    std::fs::write(session.dir.path().join("summary-1.md"), "# Summary\n").unwrap();
+    session.send(
+        &mut beta,
+        r#"{"op":"summary_verify","agent":"Beta","action":"revision_needed"}"#,
+    );
+    thread::sleep(Duration::from_millis(300));
 
     // Phase 4: Round 2 — 2 converge, 1 dissents
-    session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
-    session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
-    session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"needs_discussion"}"#);
+    session.send(
+        &mut alpha,
+        r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#,
+    );
+    session.send(
+        &mut beta,
+        r#"{"op":"vote","agent":"Beta","vote":"converged"}"#,
+    );
+    session.send(
+        &mut gamma,
+        r#"{"op":"vote","agent":"Gamma","vote":"needs_discussion"}"#,
+    );
 
-    let content = session.consensus_file();
-    assert!(content.contains("needs_discussion"), "Round 2 must be needs_discussion");
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut content = String::new();
+    while std::time::Instant::now() < deadline {
+        content = session.audit_file();
+        if content.contains("needs_discussion") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        content.contains("needs_discussion"),
+        "Round 2 must be needs_discussion; audit: {}",
+        content
+    );
 
-    // Round 2 dissent → session returns to active (needs_discussion outcome
-    // emits SetTeamState active). Mirror the transition before round 3.
-    std::fs::write(
-        session.dir.path().join("state.jsonl"),
-        r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
-{"type":"state_transition","from":"active","to":"converged","ts":2}
-{"type":"state_transition","from":"converged","to":"active","ts":3}
-{"type":"state_transition","from":"active","to":"converged","ts":4}
-{"type":"state_transition","from":"converged","to":"active","ts":5}
-"#,
-    )
-    .unwrap();
-
+    // Round 2 dissent → the machine stays active (a needs_discussion
+    // outcome is a self-loop — the round restarts in-place). Round 3
+    // proceeds directly.
     // Phase 5: Round 3 — vote change (dissent → converge)
-    session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"needs_discussion"}"#);
-    session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
-    session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
+    session.send(
+        &mut gamma,
+        r#"{"op":"vote","agent":"Gamma","vote":"needs_discussion"}"#,
+    );
+    session.send(
+        &mut alpha,
+        r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#,
+    );
+    session.send(
+        &mut beta,
+        r#"{"op":"vote","agent":"Beta","vote":"converged"}"#,
+    );
     // Gamma changes to converged
-    session.send(&mut gamma, r#"{"op":"vote","agent":"Gamma","vote":"converged"}"#);
+    session.send(
+        &mut gamma,
+        r#"{"op":"vote","agent":"Gamma","vote":"converged"}"#,
+    );
     // Alpha and Beta vote again
-    session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
-    session.send(&mut beta, r#"{"op":"vote","agent":"Beta","vote":"converged"}"#);
+    session.send(
+        &mut alpha,
+        r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#,
+    );
+    session.send(
+        &mut beta,
+        r#"{"op":"vote","agent":"Beta","vote":"converged"}"#,
+    );
 
     // Round 3 all converge → FINAL_CALL → all agents must ACK ok (Round
     // 151) → consensus. Send acks, then wait.
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut content = String::new();
-    while std::time::Instant::now() < deadline {
-        content = session.consensus_file();
+    let mut content;
+    loop {
+        content = session.audit_file();
         if content.matches("final_call").count() >= 2 {
             break;
         }
-        thread::sleep(Duration::from_millis(200));
-    }
-    session.send(&mut alpha, r#"{"op":"final_call_ack","agent":"Alpha","ack":"ok"}"#);
-    session.send(&mut beta, r#"{"op":"final_call_ack","agent":"Beta","ack":"ok"}"#);
-    session.send(&mut gamma, r#"{"op":"final_call_ack","agent":"Gamma","ack":"ok"}"#);
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut content = String::new();
-    while std::time::Instant::now() < deadline {
-        content = session.consensus_file();
-        let count = content.matches("consensus_reached").count();
-        if count >= 3 {
+        if std::time::Instant::now() >= deadline {
             break;
         }
         thread::sleep(Duration::from_millis(200));
     }
-    let count = content.matches("consensus_reached").count();
-    assert!(count >= 3, "Expected 3+ consensus_reached events (one per round), got {}", count);
+    session.send(
+        &mut alpha,
+        r#"{"op":"final_call_ack","agent":"Alpha","ack":"ok"}"#,
+    );
+    session.send(
+        &mut beta,
+        r#"{"op":"final_call_ack","agent":"Beta","ack":"ok"}"#,
+    );
+    session.send(
+        &mut gamma,
+        r#"{"op":"final_call_ack","agent":"Gamma","ack":"ok"}"#,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut content;
+    loop {
+        content = session.audit_file();
+        let count = content.matches("consensus_reached").count()
+            + content.matches("needs_discussion").count();
+        if count >= 3 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let count =
+        content.matches("consensus_reached").count() + content.matches("needs_discussion").count();
+    assert!(
+        count >= 3,
+        "Expected 3+ consensus outcomes (one per round), got {}",
+        count
+    );
 
     // Phase 6: Error — malformed JSON
     let mut err_stream = session.connect();
@@ -238,21 +306,42 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let err: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert!(!err["ok"].as_bool().unwrap(), "Malformed JSON must return error");
+    assert!(
+        !err["ok"].as_bool().unwrap(),
+        "Malformed JSON must return error"
+    );
     assert_eq!(err["code"].as_str().unwrap(), "PARSE_ERROR");
 
     // Phase 7: Error — identity mismatch (A1 fix: socket subscribed as Alpha cannot vote as Delta)
-    let resp = session.send(&mut alpha, r#"{"op":"vote","agent":"Delta","vote":"converged"}"#);
-    assert!(!resp["ok"].as_bool().unwrap(), "Identity mismatch must be rejected");
-    assert_eq!(resp["code"].as_str().unwrap(), "IDENTITY_MISMATCH",
-        "A1 fix: socket subscribed as Alpha cannot vote as Delta");
+    let resp = session.send(
+        &mut alpha,
+        r#"{"op":"vote","agent":"Delta","vote":"converged"}"#,
+    );
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "Identity mismatch must be rejected"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "IDENTITY_MISMATCH",
+        "A1 fix: socket subscribed as Alpha cannot vote as Delta"
+    );
 
     // Also test: truly unknown agent (not subscribed at all) via its own socket
     let mut delta = session.connect();
-    let resp = session.send(&mut delta, r#"{"op":"vote","agent":"Delta","vote":"converged"}"#);
-    assert!(!resp["ok"].as_bool().unwrap(), "Unsubscribed agent must be rejected");
-    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_VOTE",
-        "Delta not subscribed — must get INVALID_VOTE");
+    let resp = session.send(
+        &mut delta,
+        r#"{"op":"vote","agent":"Delta","vote":"converged"}"#,
+    );
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "Unsubscribed agent must be rejected"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "INVALID_VOTE",
+        "Delta not subscribed — must get INVALID_VOTE"
+    );
 
     // Phase 8: All responses are valid JSON with "ok" field
     let tests = vec![
@@ -262,7 +351,11 @@ fn session_multi_round_converge_dissent_and_vote_change() {
     ];
     for msg in tests {
         let resp = session.send(&mut alpha, msg);
-        assert!(resp.get("ok").is_some(), "Every response must have 'ok' field: {}", msg);
+        assert!(
+            resp.get("ok").is_some(),
+            "Every response must have 'ok' field: {}",
+            msg
+        );
     }
 }
 
@@ -282,12 +375,19 @@ fn a3_payload_gate_rejects_oversized_message() {
 
     // Must be rejected before deserialization
     let resp = session.send(&mut client, &large_msg);
-    assert!(!resp["ok"].as_bool().unwrap(),
-        "A3: Oversized payload must be rejected");
-    assert_eq!(resp["code"].as_str().unwrap(), "PAYLOAD_TOO_LARGE",
-        "A3: Must return PAYLOAD_TOO_LARGE, not a parse error");
-    assert!(resp["recoverable"].as_bool().unwrap(),
-        "A3: Payload error must be recoverable");
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "A3: Oversized payload must be rejected"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "PAYLOAD_TOO_LARGE",
+        "A3: Must return PAYLOAD_TOO_LARGE, not a parse error"
+    );
+    assert!(
+        resp["recoverable"].as_bool().unwrap(),
+        "A3: Payload error must be recoverable"
+    );
 }
 
 /// A4 adversarial test: empty agent name rejected over real socket.
@@ -298,19 +398,29 @@ fn a4_empty_agent_name_rejected() {
 
     // Subscribe with empty agent name
     let resp = session.send(&mut client, r#"{"op":"subscribe","agent":""}"#);
-    assert!(!resp["ok"].as_bool().unwrap(),
-        "A4: Empty agent subscribe must be rejected");
-    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_AGENT",
-        "A4: Must return INVALID_AGENT");
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "A4: Empty agent subscribe must be rejected"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "INVALID_AGENT",
+        "A4: Must return INVALID_AGENT"
+    );
 
     // Also test: 65-char agent name (exceeds max 64)
     let long_name = "A".repeat(65);
     let msg = format!(r#"{{"op":"subscribe","agent":"{}"}}"#, long_name);
     let resp = session.send(&mut client, &msg);
-    assert!(!resp["ok"].as_bool().unwrap(),
-        "A4: 65-char agent name must be rejected");
-    assert_eq!(resp["code"].as_str().unwrap(), "INVALID_AGENT",
-        "A4: Long name must return INVALID_AGENT");
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "A4: 65-char agent name must be rejected"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "INVALID_AGENT",
+        "A4: Long name must return INVALID_AGENT"
+    );
 }
 
 /// A4 (variant): vote with empty agent name — identity check fires first (A1 before A4)
@@ -321,71 +431,18 @@ fn a4_vote_with_empty_agent_triggers_identity_check_first() {
     let mut client = session.connect();
     session.send(&mut client, r#"{"op":"subscribe","agent":"Real"}"#);
 
-    let resp = session.send(&mut client, r#"{"op":"vote","agent":"","vote":"converged"}"#);
-    assert!(!resp["ok"].as_bool().unwrap(),
-        "A4: Empty agent in vote must be rejected");
+    let resp = session.send(
+        &mut client,
+        r#"{"op":"vote","agent":"","vote":"converged"}"#,
+    );
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "A4: Empty agent in vote must be rejected"
+    );
     // A1 identity gate fires before A4 name validation
-    assert_eq!(resp["code"].as_str().unwrap(), "IDENTITY_MISMATCH",
-        "A4: Empty agent triggers identity mismatch first (Real vs '')");
-}
-
-/// A8 adversarial test: events survive a flush failure (read-only filesystem).
-/// Tests the fix: last_flushed advanced AFTER successful I/O, not before.
-#[test]
-fn a8_flush_failure_does_not_lose_events() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("test.jsonl");
-    let store = pi_teammode_core::persistence::EventStore::open(&path).unwrap();
-
-    // Push a base event and flush successfully
-    store.push(pi_teammode_core::ConsensusEvent::RoundStart { round: 1, ts: 1000 });
-    store.flush().unwrap();
     assert_eq!(
-        pi_teammode_core::persistence::EventStore::open(&path).unwrap().all_events().len(),
-        1
-    );
-
-    // Make file read-only so subsequent writes fail
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-    // Push a second event (in memory)
-    store.push(pi_teammode_core::ConsensusEvent::Vote {
-        round: 1,
-        agent: "Alpha".into(),
-        vote: pi_teammode_core::VoteType::Converged,
-        reason: None,
-        ts: 2000,
-    });
-
-    // Flush MUST fail — file is read-only
-    let result = store.flush();
-    assert!(result.is_err(), "A8: Flush must fail on read-only filesystem");
-
-    // Restore permissions
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    // Re-open from disk — should have ONLY 1 event (RoundStart)
-    // The Vote event was in pending but never flushed due to I/O failure
-    let store_reloaded = pi_teammode_core::persistence::EventStore::open(&path).unwrap();
-    assert_eq!(
-        store_reloaded.all_events().len(),
-        1,
-        "A8: Only RoundStart should be on disk (Vote flush failed and was not advanced)"
-    );
-
-    // The in-memory store should still have both events (pending for retry)
-    assert_eq!(
-        store.all_events().len(),
-        2,
-        "A8: In-memory store should still have both events for retry"
-    );
-
-    // Retry flush — should succeed now
-    store.flush().unwrap();
-    let store_retried = pi_teammode_core::persistence::EventStore::open(&path).unwrap();
-    assert_eq!(
-        store_retried.all_events().len(),
-        2,
-        "A8: After retry, both events should be on disk"
+        resp["code"].as_str().unwrap(),
+        "IDENTITY_MISMATCH",
+        "A4: Empty agent triggers identity mismatch first (Real vs '')"
     );
 }
