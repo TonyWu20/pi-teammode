@@ -1091,3 +1091,47 @@ fn topic_write_rejects_dangling_wikilink() {
         "002-dangling.md must NOT exist — the write was rejected"
     );
 }
+
+/// Oracle 20 (round 186, conductor 911, Alpha 246/249, Beta 258/260): a
+/// completed session HOLDS — a vote in COMPLETE is REJECTED with
+/// SESSION_COMPLETE (no self-reopen, the 594 activity-reopen is removed).
+/// Only the conductor's SetTeamState(active) reopens via the typed arc.
+#[test]
+fn vote_in_complete_rejected_no_reopen() {
+    let session = LifecycleTest::start();
+    // Fixture: session already at complete (the post-verification state).
+    std::fs::write(
+        session.dir.path().join("state.jsonl"),
+        r#"{"type":"state_transition","from":"forming","to":"active","ts":1}
+{"type":"state_transition","from":"active","to":"converged","ts":2}
+{"type":"state_transition","from":"converged","to":"verifying","ts":3}
+{"type":"state_transition","from":"verifying","to":"complete","ts":4}
+"#,
+    )
+    .unwrap();
+
+    let mut alpha = session.connect();
+    let resp = session.send(&mut alpha, r#"{"op":"subscribe","agent":"Alpha"}"#);
+    assert!(resp["ok"].as_bool().unwrap());
+
+    // A vote in complete must be REJECTED (no self-reopen into round N+1).
+    let resp = session.send(&mut alpha, r#"{"op":"vote","agent":"Alpha","vote":"converged"}"#);
+    assert!(
+        !resp["ok"].as_bool().unwrap(),
+        "A vote in complete must be rejected (complete holds)"
+    );
+    assert_eq!(
+        resp["code"].as_str().unwrap(),
+        "SESSION_COMPLETE",
+        "The rejection must carry the SESSION_COMPLETE code"
+    );
+
+    // The state must STILL be complete — no reopen happened.
+    let state = session.state_file();
+    assert!(
+        state.contains(r#""to":"complete""#)
+            && !state.contains(r#""from":"complete","to":"active""#),
+        "The state must remain complete after the rejected vote (no self-reopen). Got: {}",
+        state
+    );
+}

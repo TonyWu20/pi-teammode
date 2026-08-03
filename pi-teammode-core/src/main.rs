@@ -758,7 +758,27 @@ fn run_consensus_check(
                 let session = current_session(state);
                 let to_state = SessionState::from_name(&new_state);
                 let prev = session.current_state();
-                if prev != to_state {
+                // Round 186 (conductor 911): the conductor's reopen of a
+                // completed session routes through the typed arc
+                // (conductor_reopen → return_to_active) — the single
+                // conductor-path reopen. The generic append below would
+                // also work (the arc is legal), but the typed method keeps
+                // the complete→active reopen compile-time-gated and named.
+                if prev == SessionState::Complete
+                    && to_state == SessionState::Active
+                {
+                    if let Some(ev) = conductor_reopen(state) {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            if let Ok(mut f) = fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&state_path)
+                            {
+                                let _ = writeln!(f, "{}", line);
+                            }
+                        }
+                    }
+                } else if prev != to_state {
                     if session.validate_op(to_state).is_err() {
                         // Illegal arc — log, still notify intent.
                         state.log_team_error(
@@ -935,29 +955,28 @@ fn dispatch(
             // string comparison. Votes outside ACTIVE are REJECTED before
             // recording (Option A — the round counter can't advance on any
             // action). Forming = pre-convergence (fresh session).
-            // 594 activity-reopen: a vote in COMPLETE returns the session
-            // to active via the typed arc (return_to_active), so the team's
-            // continued discussion forms the next round.
+            // Round 186 (conductor 911, Alpha 246/249, Beta 258/260): the
+            // 594 activity-reopen is REMOVED — a completed session HOLDS.
+            // The rush into round N+1 on settled ground (the conductor's
+            // "could not stay in completed") came from the vote-triggered
+            // return_to_active. Votes in COMPLETE are now rejected; only the
+            // conductor's actions (inject/guidance/start via
+            // conductor_reopen) reopen the session. The typed arc stays
+            // compile-time-gated — it just moves from the vote path to the
+            // conductor path (zero fsm.rs changes).
             let session = current_session(state);
             match session {
                 AnySession::Active(_) | AnySession::Forming(_) => {}
-                AnySession::Complete(s) => {
-                    // Activity-driven reopen: complete → active via the
-                    // compile-time-gated typed transition.
-                    let active: TypedSession<ActiveTag> = s.return_to_active();
-                    if let Some(ev) = active.events.last().cloned() {
-                        if let Ok(line) = serde_json::to_string(&ev) {
-                            let state_path = state.whiteboard_dir.join("state.jsonl");
-                            if let Ok(mut f) = fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&state_path)
-                            {
-                                let _ = writeln!(f, "{}", line);
-                            }
-                        }
-                    }
-                    state.push_conductor(&format!("state:active"));
+                AnySession::Complete(_) => {
+                    // Round 186 (conductor 911): complete HOLDS — a vote
+                    // cannot self-reopen. The conductor's inject/guidance/
+                    // start reopens via conductor_reopen.
+                    return ServerResponse::error(
+                        "SESSION_COMPLETE",
+                        "Vote rejected: session is complete — awaiting the conductor's direction to start the next round.",
+                        true,
+                        Some("The conductor's inject/guidance/start reopens the session."),
+                    );
                 }
                 other => {
                     // Round 174-178 (Beta 237, Gamma 306): SESSION_NOT_ACTIVE
@@ -1739,6 +1758,18 @@ fn current_session(state: &ServerState) -> AnySession {
     AnySession::from_events(read_state_transitions(
         &state.whiteboard_dir.join("state.jsonl"),
     ))
+}
+
+/// Round 186 (conductor 911, Alpha 249, Beta 260): the SINGLE conductor-path
+/// reopen. A completed session HOLDS until the conductor reopens it — the
+/// typed arc (return_to_active, compile-time-gated) moves from the vote path
+/// to the conductor path. Returns the appended transition event; the caller
+/// persists it. Pure: no side effects here.
+fn conductor_reopen(state: &ServerState) -> Option<ConsensusEvent> {
+    match current_session(state) {
+        AnySession::Complete(s) => s.return_to_active().events.last().cloned(),
+        _ => None,
+    }
 }
 
 fn durable_state_push(state: &ServerState, to: &str, status_msg: &str) {
