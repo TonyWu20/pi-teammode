@@ -19,6 +19,13 @@ import { writeFileAtomic } from "./whiteboard.ts";
 
 const DEFAULT_PORT = 3456;
 
+// Round 174-178 (Alpha 212, Gamma 310): the normalizeRepliesTo warn-once
+// dedup was a per-render Set (fresh every buildDashboardData pass), so a
+// broken wikilink re-warned on every render/restart — the conductor saw the
+// normalize error "AGAIN". Persist the dedup module-level, keyed by session:
+// warn ONCE per unmatched link per session, forever.
+const unmatchedWarnsBySession = new Map<string, Set<string>>();
+
 // ── Helpers ─────────────────────────────────────────────────
 
 function readConsensusFile(session: TeamSession): any {
@@ -314,8 +321,14 @@ function buildDashboardData(session: TeamSession): any {
       const projectFiles = ["RUST_CORE_IMPLEMENTATION_PLAN.md"]
         .filter((f: string) => fs.existsSync(path.join(projectRoot, f)));
       const knownFiles = new Set([...allTopicFiles, ...sessionFiles, ...projectFiles]);
-      // Dedup warnings — warn once per unmatched link per session
-      const unmatchedWarns = new Set<string>();
+      // Round 174-178 (Alpha 212): warn once per unmatched link per session
+      // — persisted module-level (was a per-render Set that re-warned on
+      // every dashboard restart).
+      let unmatchedWarns = unmatchedWarnsBySession.get(session.id);
+      if (!unmatchedWarns) {
+        unmatchedWarns = new Set<string>();
+        unmatchedWarnsBySession.set(session.id, unmatchedWarns);
+      }
       function normalizeRepliesTo(raw: string | null): string | null {
         if (!raw) return null;
         // Exact match

@@ -498,13 +498,20 @@ fn send_response(
     agent: Option<&str>,
 ) -> bool {
     // If the response is an error, also log to errors.jsonl
+    // Round 174-178 (Beta 237, Gamma 306): SESSION_NOT_ACTIVE is a NORMAL
+    // lifecycle rejection (agents vote during converged/verifying/
+    // awaiting_ack) — it was logged per-rejection, spamming errors.jsonl
+    // and contributing to the TUI lag. The agent sees the rejection in the
+    // tool response; skip the error-log for this code.
     if !response.ok {
         if let (Some(code), Some(message)) = (&response.code, &response.message) {
-            state.log_team_error(
-                &TeamError::Internal(format!("{}: {}", code, message)),
-                agent,
-                Some("dispatch"),
-            );
+            if code != "SESSION_NOT_ACTIVE" {
+                state.log_team_error(
+                    &TeamError::Internal(format!("{}: {}", code, message)),
+                    agent,
+                    Some("dispatch"),
+                );
+            }
         }
     }
 
@@ -951,6 +958,13 @@ fn dispatch(
                     state.push_conductor(&format!("state:active"));
                 }
                 other => {
+                    // Round 174-178 (Beta 237, Gamma 306): SESSION_NOT_ACTIVE
+                    // is a NORMAL lifecycle rejection (agents vote during
+                    // converged/verifying/awaiting_ack), not an error — it
+                    // was logged per-rejection at dispatch (see the log
+                    // skip), spamming errors.jsonl and contributing to the
+                    // TUI lag. The agent sees the rejection in the tool
+                    // response.
                     return ServerResponse::error(
                         "SESSION_NOT_ACTIVE",
                         &format!(

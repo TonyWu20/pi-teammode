@@ -65,6 +65,41 @@ var sessions = new Map<string, TeamSession>();
 var conductorApi: any = null; // stored reference for watcher notifications
 var conductorCtx: any = null; // stored reference for status updates
 
+// Round 174-178 (Alpha 210, Gamma 307): TUI toast coalescer. Every
+// conductor_notify message became a ui.notify toast with no dedup/throttle
+// — at high round frequency the toast stream saturated the render loop and
+// the conductor's TUI became unresponsive (the hard-exit report).
+// Coalesce: identical consecutive messages collapse (dedup), and a burst of
+// distinct messages within 1s renders as ONE toast showing the latest with
+// a count.
+let lastToastText: string | null = null;
+let lastToastAt = 0;
+let pendingToastText: string | null = null;
+let pendingToastCount = 0;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+function coalescedToast(message: string): void {
+  const now = Date.now();
+  if (message === lastToastText && now - lastToastAt < 5000) {
+    // Identical message within 5s — dedup (already shown).
+    lastToastAt = now;
+    return;
+  }
+  pendingToastText = message;
+  pendingToastCount += 1;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    if (!conductorCtx || !pendingToastText) return;
+    const suffix =
+      pendingToastCount > 1 ? ` (×${pendingToastCount})` : "";
+    conductorCtx.ui.notify(`⚡ ${pendingToastText}${suffix}`, "info");
+    lastToastText = pendingToastText;
+    lastToastAt = Date.now();
+    pendingToastText = null;
+    pendingToastCount = 0;
+    toastTimer = null;
+  }, 1000);
+}
+
 export function setConductorApi(api: any): void {
   conductorApi = api;
 }
@@ -428,6 +463,7 @@ function startWatcher(session: TeamSession, _ctx: ExtensionContext): void {
           filename.endsWith(".pid") ||
           filename.endsWith(".jsonl") ||
           filename.endsWith(".sock") ||
+          filename.includes(".tmp.") ||
           filename === "consensus.json" ||
           filename === "config.json"
         )
@@ -2233,9 +2269,9 @@ function connectConductorChannel(session: TeamSession): void {
             // status: prefixed messages to updateWhiteboardStatus.
             updateWhiteboardStatus(session, message.slice("status:".length));
           } else {
-            if (conductorCtx) {
-              conductorCtx.ui.notify(`⚡ ${message}`, "info");
-            }
+            // Round 174-178 (Alpha 210, Gamma 307): coalesce toasts —
+            // 1s window + identical-message dedup (see coalescedToast).
+            coalescedToast(message);
           }
         } else if (msg.op === "inbox_write") {
           // Rust asked TS to deliver an inbox message
