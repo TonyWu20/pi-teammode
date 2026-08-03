@@ -139,6 +139,7 @@ const VOTE_BANNED_STATES = [
   "converged",
   "verifying",
   "waiting_for_user",
+  "executing",
   "complete",
 ];
 const REMOVED_TOOLS = ["team_vote"];
@@ -913,6 +914,9 @@ export function setDesignatedImplementer(
   // setTeamState handles persistence + in-memory state + UI sync + validation.
   // Throws TransitionError if the transition is invalid (Phase 0 item #2).
   setTeamState(session, "executing");
+  // Guidance 390/416: the vote is not legal during execute — the machine
+  // stays Complete (the round is closed) or pauses; the vote tool is hidden.
+  applyStateToolRestrictions("executing");
   // Record in append-only timeline
   appendConsensusEvent(session, {
     type: "execution_begin",
@@ -948,9 +952,33 @@ export function clearDesignatedImplementer(session: TeamSession): void {
   // Clear in-memory designated implementer before state transition —
   // setTeamState reads session.designatedImplementer to persist null.
   session.designatedImplementer = null;
+  // Guidance 416: under rust-primary, the machine stays Complete after a
+  // round completed (execute/lock never moved it). The conductor's lock IS
+  // the reopen intent — emit the machine's reopen op (Complete → Active,
+  // round N+1) so the team can audit and discuss the implementation. The
+  // SAME op the reconnect path uses (the resume-of-complete branch).
+  if ((session as any).rustActive === true) {
+    try {
+      const markPath = path.join(session.whiteboardDir, "mark.jsonl");
+      if (fs.existsSync(markPath)) {
+        const lines = fs
+          .readFileSync(markPath, "utf-8")
+          .split("\n")
+          .filter((l) => l.trim());
+        const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
+        if (last && last.state === "complete") {
+          sendRustOp(session, { op: "reopen" });
+        }
+      }
+    } catch {
+      /* corrupt/absent mark — the machine's boot handles it visibly */
+    }
+  }
   // setTeamState handles persistence + in-memory state + UI sync + validation.
   // Throws TransitionError if the transition is invalid (Phase 0 item #2).
   setTeamState(session, "active");
+  // Guidance 390: the release re-enables the vote tool for the audit phase.
+  applyStateToolRestrictions("active");
   // Record in append-only timeline
   appendConsensusEvent(session, {
     type: "execution_end",
@@ -2449,17 +2477,28 @@ function connectConductorChannel(session: TeamSession): void {
           }
         }
         if (lastTo && lastTo !== session.state) {
-          try {
-            setTeamState(session, lastTo as TeamState);
-          } catch {
-            // TS table may reject (e.g. stopped→active needs user action);
-            // log for audit but don't crash the channel.
-            logError(process.cwd(), session.id, {
-              code: "CONDUCTOR_RESYNC_REJECTED",
-              message: `Resync state ${session.state} → ${lastTo} rejected by TS transition table`,
-              recovery: RecoveryHint.Correct,
-              context: "conductor_channel_resync",
-            });
+          if ((session as any).rustActive === true) {
+            // Guidance 383/416: under rust-primary the machine's typed state
+            // IS the authority — apply it DIRECTLY. The TS transition table
+            // must not gate the machine's state (it rejected the resync's
+            // application — CONDUCTOR_RESYNC_REJECTED — leaving the state
+            // stale and the tool gating following the stale state).
+            session.state = lastTo as TeamState;
+            applyStateToolRestrictions(lastTo);
+            updateWhiteboardStatus(session, lastTo);
+          } else {
+            try {
+              setTeamState(session, lastTo as TeamState);
+            } catch {
+              // TS table may reject (e.g. stopped→active needs user action);
+              // log for audit but don't crash the channel.
+              logError(process.cwd(), session.id, {
+                code: "CONDUCTOR_RESYNC_REJECTED",
+                message: `Resync state ${session.state} → ${lastTo} rejected by TS transition table`,
+                recovery: RecoveryHint.Correct,
+                context: "conductor_channel_resync",
+              });
+            }
           }
         }
       } catch {
