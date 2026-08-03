@@ -1,6 +1,66 @@
 use crate::protocol::{AgentName, StateName};
 use thiserror::Error;
 
+/// The typed wire error-code taxonomy. Every code is a variant — no string
+/// literals scattered through the machine or the socket layer. The wire
+/// bytes (the legacy all-caps codes) live in ONE place: `wire()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    ParseError,
+    IoError,
+    DiskFull,
+    Internal,
+    LockPoisoned,
+    InvalidVote,
+    RoundStale,
+    SerializeError,
+    EncodingError,
+    UnknownOp,
+    PayloadTooLarge,
+    InvalidTransition,
+    InvalidAgent,
+    IdentityMismatch,
+    NotifyTargetOffline,
+    SessionNotActive,
+    AckNotInPhase,
+    SessionComplete,
+    PathTraversal,
+    ReplyToMissing,
+    ReplyToSelf,
+    BrokenLink,
+}
+
+impl ErrorCode {
+    /// The wire bytes (byte-identical to the legacy codes — the extension
+    /// matches on them). The parity test asserts this table.
+    pub fn wire(self) -> &'static str {
+        match self {
+            ErrorCode::ParseError => "PARSE_ERROR",
+            ErrorCode::IoError => "IO_ERROR",
+            ErrorCode::DiskFull => "DISK_FULL",
+            ErrorCode::Internal => "INTERNAL",
+            ErrorCode::LockPoisoned => "LOCK_POISONED",
+            ErrorCode::InvalidVote => "INVALID_VOTE",
+            ErrorCode::RoundStale => "ROUND_STALE",
+            ErrorCode::SerializeError => "SERIALIZE_ERROR",
+            ErrorCode::EncodingError => "ENCODING_ERROR",
+            ErrorCode::UnknownOp => "UNKNOWN_OP",
+            ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            ErrorCode::InvalidTransition => "INVALID_TRANSITION",
+            ErrorCode::InvalidAgent => "INVALID_AGENT",
+            ErrorCode::IdentityMismatch => "IDENTITY_MISMATCH",
+            ErrorCode::NotifyTargetOffline => "NOTIFY_TARGET_OFFLINE",
+            ErrorCode::SessionNotActive => "SESSION_NOT_ACTIVE",
+            ErrorCode::AckNotInPhase => "ACK_NOT_IN_PHASE",
+            ErrorCode::SessionComplete => "SESSION_COMPLETE",
+            ErrorCode::PathTraversal => "PATH_TRAVERSAL",
+            ErrorCode::ReplyToMissing => "REPLYTO_MISSING",
+            ErrorCode::ReplyToSelf => "REPLYTO_SELF",
+            ErrorCode::BrokenLink => "BROKEN_LINK",
+        }
+    }
+}
+
 /// Structured error types for pi-teammode consensus engine.
 /// Uses thiserror derive — callers match on variants, binary converts to ServerResponse.
 #[derive(Debug, Error)]
@@ -43,31 +103,30 @@ pub enum TeamError {
 }
 
 impl TeamError {
-    /// Error code string for wire protocol (ServerResponse.code).
-    pub fn code(&self) -> &'static str {
+    /// The typed error code — the wire bytes come from `ErrorCode::wire()`.
+    pub fn code(&self) -> ErrorCode {
         match self {
-            TeamError::ParseError(_) => "PARSE_ERROR",
-            TeamError::Io(_) => "IO_ERROR",
-            TeamError::DiskFull(_) => "DISK_FULL",
-            TeamError::Internal(_) => "INTERNAL",
-            TeamError::LockPoisoned(_) => "LOCK_POISONED",
-            TeamError::InvalidVote { .. } => "INVALID_VOTE",
-            TeamError::RoundStale(_) => "ROUND_STALE",
-            TeamError::SerializeError(_) => "SERIALIZE_ERROR",
-            TeamError::EncodingError(_) => "ENCODING_ERROR",
-            TeamError::UnknownOp { .. } => "UNKNOWN_OP",
-            TeamError::PayloadTooLarge { .. } => "PAYLOAD_TOO_LARGE",
-            TeamError::InvalidTransition { .. } => "INVALID_TRANSITION",
+            TeamError::ParseError(_) => ErrorCode::ParseError,
+            TeamError::Io(_) => ErrorCode::IoError,
+            TeamError::DiskFull(_) => ErrorCode::DiskFull,
+            TeamError::Internal(_) => ErrorCode::Internal,
+            TeamError::LockPoisoned(_) => ErrorCode::LockPoisoned,
+            TeamError::InvalidVote { .. } => ErrorCode::InvalidVote,
+            TeamError::RoundStale(_) => ErrorCode::RoundStale,
+            TeamError::SerializeError(_) => ErrorCode::SerializeError,
+            TeamError::EncodingError(_) => ErrorCode::EncodingError,
+            TeamError::UnknownOp { .. } => ErrorCode::UnknownOp,
+            TeamError::PayloadTooLarge { .. } => ErrorCode::PayloadTooLarge,
+            TeamError::InvalidTransition { .. } => ErrorCode::InvalidTransition,
         }
     }
 
     /// Whether the agent can retry this operation.
     pub fn recoverable(&self) -> bool {
-        match self {
-            TeamError::DiskFull(_) | TeamError::Io(_) => false,
-            TeamError::SerializeError(_) => false,
-            _ => true,
-        }
+        !matches!(
+            self,
+            TeamError::DiskFull(_) | TeamError::Io(_) | TeamError::SerializeError(_)
+        )
     }
 
     /// Agent-actionable suggestion, or None if escalated to conductor.
@@ -84,19 +143,11 @@ impl TeamError {
             TeamError::EncodingError(_) => Some("Use valid UTF-8 in your message."),
             TeamError::UnknownOp { .. } => Some("TS fallback will handle this operation."),
             TeamError::PayloadTooLarge { .. } => Some("Reduce your message size."),
-            TeamError::InvalidTransition { .. } => Some("This operation is not allowed in the current session state."),
+            TeamError::InvalidTransition { .. } => {
+                Some("This operation is not allowed in the current session state.")
+            }
         }
     }
-}
-
-/// Log entry for persistent error audit trail (errors.jsonl).
-#[derive(Debug, serde::Serialize)]
-pub struct ErrorLogEntry {
-    pub ts: u64,
-    pub code: String,
-    pub message: String,
-    pub agent: Option<String>,
-    pub op: Option<String>,
 }
 
 #[cfg(test)]
@@ -104,13 +155,43 @@ mod tests {
     use super::*;
     use crate::protocol::ServerResponse;
 
+    /// The wire byte-parity contract: every typed code's wire bytes match
+    /// the legacy all-caps string the extension matches on. One table.
+    #[test]
+    fn wire_codes_are_byte_identical_to_legacy() {
+        assert_eq!(ErrorCode::ParseError.wire(), "PARSE_ERROR");
+        assert_eq!(ErrorCode::IoError.wire(), "IO_ERROR");
+        assert_eq!(ErrorCode::DiskFull.wire(), "DISK_FULL");
+        assert_eq!(ErrorCode::Internal.wire(), "INTERNAL");
+        assert_eq!(ErrorCode::LockPoisoned.wire(), "LOCK_POISONED");
+        assert_eq!(ErrorCode::InvalidVote.wire(), "INVALID_VOTE");
+        assert_eq!(ErrorCode::RoundStale.wire(), "ROUND_STALE");
+        assert_eq!(ErrorCode::SerializeError.wire(), "SERIALIZE_ERROR");
+        assert_eq!(ErrorCode::EncodingError.wire(), "ENCODING_ERROR");
+        assert_eq!(ErrorCode::UnknownOp.wire(), "UNKNOWN_OP");
+        assert_eq!(ErrorCode::PayloadTooLarge.wire(), "PAYLOAD_TOO_LARGE");
+        assert_eq!(ErrorCode::InvalidTransition.wire(), "INVALID_TRANSITION");
+        assert_eq!(ErrorCode::InvalidAgent.wire(), "INVALID_AGENT");
+        assert_eq!(ErrorCode::IdentityMismatch.wire(), "IDENTITY_MISMATCH");
+        assert_eq!(
+            ErrorCode::NotifyTargetOffline.wire(),
+            "NOTIFY_TARGET_OFFLINE"
+        );
+        assert_eq!(ErrorCode::SessionNotActive.wire(), "SESSION_NOT_ACTIVE");
+        assert_eq!(ErrorCode::AckNotInPhase.wire(), "ACK_NOT_IN_PHASE");
+        assert_eq!(ErrorCode::SessionComplete.wire(), "SESSION_COMPLETE");
+        assert_eq!(ErrorCode::PathTraversal.wire(), "PATH_TRAVERSAL");
+        assert_eq!(ErrorCode::ReplyToMissing.wire(), "REPLYTO_MISSING");
+        assert_eq!(ErrorCode::ReplyToSelf.wire(), "REPLYTO_SELF");
+        assert_eq!(ErrorCode::BrokenLink.wire(), "BROKEN_LINK");
+    }
+
     #[test]
     fn parse_error_is_recoverable() {
-        let err = TeamError::ParseError(
-            serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
-        );
+        let err =
+            TeamError::ParseError(serde_json::from_str::<serde_json::Value>("{").unwrap_err());
         assert!(err.recoverable());
-        assert_eq!(err.code(), "PARSE_ERROR");
+        assert_eq!(err.code().wire(), "PARSE_ERROR");
     }
 
     #[test]
@@ -120,21 +201,21 @@ mod tests {
             "denied",
         ));
         assert!(!err.recoverable());
-        assert_eq!(err.code(), "IO_ERROR");
+        assert_eq!(err.code().wire(), "IO_ERROR");
     }
 
     #[test]
     fn lock_poisoned_is_recoverable() {
         let err = TeamError::LockPoisoned("test".into());
         assert!(err.recoverable());
-        assert_eq!(err.code(), "LOCK_POISONED");
+        assert_eq!(err.code().wire(), "LOCK_POISONED");
     }
 
     #[test]
     fn disk_full_is_not_recoverable() {
         let err = TeamError::DiskFull("no space".into());
         assert!(!err.recoverable());
-        assert_eq!(err.code(), "DISK_FULL");
+        assert_eq!(err.code().wire(), "DISK_FULL");
     }
 
     #[test]
@@ -143,29 +224,21 @@ mod tests {
             max: 10240,
             size: 50000,
         };
-        assert_eq!(err.code(), "PAYLOAD_TOO_LARGE");
+        assert_eq!(err.code().wire(), "PAYLOAD_TOO_LARGE");
         assert!(err.recoverable());
         assert!(err.suggestion().unwrap().contains("Reduce"));
     }
 
     #[test]
-    fn invalid_transition_via_fsm() {
-        // Integration test: call actual FSM validator, then verify error contract
-        use crate::fsm::{SessionState, validate_transition};
-        let result = validate_transition(
-            SessionState::Active,
-            SessionState::Complete,  // Active→Complete is forbidden
-        );
-        assert!(result.is_err());
-        let transition_err = result.unwrap_err();
-        assert_eq!(transition_err.from, SessionState::Active);
-        assert_eq!(transition_err.to, SessionState::Complete);
-        // Verify the FSM error converts to the correct wire protocol error
+    fn invalid_transition_error_contract() {
+        // The InvalidTransition error's wire contract (the machine's arcs are
+        // enforced by the typed methods; the error surfaces rejections).
+        use crate::protocol::StateName;
         let team_err = TeamError::InvalidTransition {
-            from: StateName(format!("{:?}", transition_err.from)),
-            to: StateName(format!("{:?}", transition_err.to)),
+            from: StateName("active".into()),
+            to: StateName("complete".into()),
         };
-        assert_eq!(team_err.code(), "INVALID_TRANSITION");
+        assert_eq!(team_err.code().wire(), "INVALID_TRANSITION");
         assert!(team_err.recoverable());
         assert!(team_err.suggestion().unwrap().contains("session state"));
         let resp: crate::protocol::ServerResponse = team_err.into();
@@ -181,4 +254,3 @@ mod tests {
         assert_eq!(resp.code.unwrap(), "INTERNAL");
     }
 }
-
