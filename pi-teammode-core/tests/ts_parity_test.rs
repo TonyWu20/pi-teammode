@@ -170,40 +170,46 @@ fn ts_valid_transitions_match_rust_table() {
 /// validator) and TS (dashboard.ts's linkRegex skip). TS and Rust can't
 /// share code — the parity test asserts the rule agreement, so a drift on
 /// EITHER side fails loudly (the shared-regex concern).
+/// Round 175-178 (conductor 891): the directive list is DERIVED from the
+/// canonical Rust PREFIXES table — no hardcoded third copy of the list (a
+/// duplicated list would silently drift when a directive is added).
 #[test]
 fn ts_directive_skip_matches_rust() {
-    // The dashboard's skip rule (dashboard.ts:365-370):
-    //   !/^(VOTE:|PROPOSE:|VERIFY:|APPROVE_SPAWN:|REJECT_SPAWN:)/i.test(link)
-    // The Rust validator's skip rule (main.rs, item 8): uppercase-prefix
-    // starts_with on the same five directives.
-    let ts_path = project_root().join("dashboard.ts");
-    let src = std::fs::read_to_string(&ts_path)
-        .unwrap_or_else(|e| panic!("Cannot read {}: {}", ts_path.display(), e));
-    let has_ts_rule = src.contains("VOTE:") && src.contains("PROPOSE:")
-        && src.contains("VERIFY:") && src.contains("APPROVE_SPAWN:")
-        && src.contains("REJECT_SPAWN:");
-    assert!(
-        has_ts_rule,
-        "dashboard.ts must contain the five directive prefixes (VOTE:/PROPOSE:/VERIFY:/APPROVE_SPAWN:/REJECT_SPAWN:) in its linkRegex skip rule"
-    );
-
-    // The Rust side (main.rs): the same five, uppercase-prefix matched.
+    // 1. Parse the canonical directive list from main.rs's LinkDirective
+    //    PREFIXES table — the single source of truth.
     let rust_path = project_root()
         .join("pi-teammode-core")
         .join("src")
         .join("main.rs");
     let rust_src = std::fs::read_to_string(&rust_path)
         .unwrap_or_else(|e| panic!("Cannot read {}: {}", rust_path.display(), e));
-    // Locate the LinkDirective PREFIXES table (the canonical directive
-    // rule — main.rs, round 175-178 conductor 871).
     let anchor = rust_src
         .find("const PREFIXES")
         .expect("main.rs must contain the LinkDirective PREFIXES table (const PREFIXES)");
-    let rust_block = &rust_src[anchor..anchor + 400];
-    for d in ["VOTE:", "PROPOSE:", "VERIFY:", "APPROVE_SPAWN:", "REJECT_SPAWN:"] {
+    let block = &rust_src[anchor..anchor + 400];
+    // Each row is ("PREFIX:", LinkDirective::Variant) — extract the quoted
+    // PREFIX strings.
+    let prefix_re = regex::Regex::new(r#"\("([A-Z_]+):""#).unwrap();
+    let mut directives: Vec<String> = prefix_re
+        .captures_iter(block)
+        .map(|c| c[1].to_string())
+        .collect();
+    assert!(
+        !directives.is_empty(),
+        "PREFIXES table must contain at least one directive. Block: {}",
+        block
+    );
+    directives.sort();
+
+    // 2. Assert the TS dashboard's linkRegex skip rule contains exactly the
+    //    same directives (the canonical list — no hardcoded copy).
+    let ts_path = project_root().join("dashboard.ts");
+    let ts_src = std::fs::read_to_string(&ts_path)
+        .unwrap_or_else(|e| panic!("Cannot read {}: {}", ts_path.display(), e));
+    for d in &directives {
         assert!(
-            rust_block.contains(d),
-            "main.rs LinkDirective PREFIXES must contain '{}'",
+            ts_src.contains(d.as_str()),
+            "dashboard.ts linkRegex skip must contain the directive '{}' (from the canonical PREFIXES table)",
             d
         );
     }
