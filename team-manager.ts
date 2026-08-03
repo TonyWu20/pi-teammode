@@ -599,15 +599,11 @@ async function handleChanges(
         "info",
       );
 
-    // Resolve the round from consensus events for the correct summary path
-    const events = readConsensusEvents(session);
-    const lastConsensus = [...events]
-      .reverse()
-      .find((e) => e.type === "consensus_reached");
-    const summaryRound =
-      lastConsensus && lastConsensus.type === "consensus_reached"
-        ? lastConsensus.round
-        : 1;
+    // Resolve the round for the summary path — under rust-primary the
+    // machine's durable round (session.round — the mark / the 363 pushes)
+    // is the authority; the TS consensus store is a stale duplicate since
+    // the 327 rewiring (the machine owns consensus).
+    const summaryRound = getCurrentRound(session);
     const summaryFile = `summary-${summaryRound}.md`;
 
     for (let i = 1; i < session.agents.length; i++) {
@@ -1185,7 +1181,8 @@ function checkConsensus(session: TeamSession): void {
       .reverse()
       .find((e) => e.type === "consensus_reached");
     if (lastConsensus && lastConsensus.type === "consensus_reached") {
-      const summaryFile = `summary-${lastConsensus.round}.md`;
+      const summaryRound = getCurrentRound(session);
+      const summaryFile = `summary-${summaryRound}.md`;
       const summaryExists = fs.existsSync(
         path.join(session.whiteboardDir, summaryFile),
       );
@@ -1205,15 +1202,15 @@ function checkConsensus(session: TeamSession): void {
             writeInbox(session, session.agents[0].name, {
               from: "conductor",
               text:
-                `⏰ URGENT: round ${lastConsensus.round} summary is NOT yet written. ` +
-                `The round cannot complete until \`summary-${lastConsensus.round}.md\` exists. ` +
+                `⏰ URGENT: round ${summaryRound} summary is NOT yet written. ` +
+                `The round cannot complete until \`summary-${summaryRound}.md\` exists. ` +
                 `Please write it now (core question, findings, dissent, open questions, recommendations).`,
               timestamp: new Date().toISOString(),
               read: false,
             });
             if (conductorCtx) {
               conductorCtx.ui.notify(
-                `⏰ Round ${lastConsensus.round} summary overdue — ${Math.round(elapsed / 1000)}s. Waiting (not bouncing).`,
+                `⏰ Round ${summaryRound} summary overdue — ${Math.round(elapsed / 1000)}s. Waiting (not bouncing).`,
                 "warn",
               );
             }
@@ -1401,13 +1398,14 @@ function checkConsensus(session: TeamSession): void {
 
 function checkVerificationComplete(session: TeamSession): void {
   if (session.state !== "verifying") return;
-  // P2-4: Always resolve round from consensus events (no pinning)
+  // The round resolves via getCurrentRound (the machine's durable round
+  // under rust-primary; the events derivation as the TS-only fallback).
   const events = readConsensusEvents(session);
   const lastConsensus = [...events]
     .reverse()
     .find((e) => e.type === "consensus_reached");
   if (!lastConsensus || lastConsensus.type !== "consensus_reached") return;
-  const summaryRound = lastConsensus.round;
+  const summaryRound = getCurrentRound(session);
 
   // Round 116 (Layer 2, Gamma 197, defense-in-depth): round-guard. If the
   // session was RESUMED after this round already completed (state.jsonl
@@ -1598,17 +1596,14 @@ function checkVerificationComplete(session: TeamSession): void {
 /// TS's checkVerificationComplete (line 1452) is the TS-only path; under
 /// Rust-primary, the conductor handler applies state:complete but never
 /// notifies, so the stale "Agents are verifying" toast persists. Resolve
-/// the round from consensus events (exact parity with line 1452's text).
+/// the round via getCurrentRound (the machine's durable round under
+/// rust-primary; the events derivation as the TS-only fallback).
 function notifyDiscussionComplete(session: TeamSession): void {
   if (!conductorCtx) return;
-  const events = readConsensusEvents(session);
-  const lastConsensus = [...events]
-    .reverse()
-    .find((e) => e.type === "consensus_reached");
-  const round =
-    lastConsensus && lastConsensus.type === "consensus_reached"
-      ? lastConsensus.round
-      : 1;
+  // Under rust-primary the machine's durable round is the authority (the
+  // TS consensus store is stale since the 327 rewiring); the events
+  // derivation remains the TS-only fallback inside getCurrentRound.
+  const round = getCurrentRound(session);
   conductorCtx.ui.notify(
     `Team ${session.id}: Discussion complete! Summary: ${session.whiteboardDir}/summary-${round}.md`,
     "info",
@@ -2798,7 +2793,8 @@ function handleSummaryVerify(
 ): void {
   (async () => {
     try {
-      // P2-4: Always resolve round from consensus events
+      // The round resolves via getCurrentRound (the machine's durable round
+      // under rust-primary; the events derivation as the TS-only fallback).
       const events = readConsensusEvents(session);
       const lastConsensus = [...events]
         .reverse()
@@ -2813,7 +2809,7 @@ function handleSummaryVerify(
         );
         return;
       }
-      const round = lastConsensus.round;
+      const round = getCurrentRound(session);
 
       const summaryFile = `summary-${round}.md`;
       const summaryPath = path.join(session.whiteboardDir, summaryFile);
