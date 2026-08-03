@@ -1241,111 +1241,12 @@ fn regex_replace_status(current: &str, content: &str) -> String {
     }
 }
 
-/// The recognized directive prefixes in [[links]] — typed, not string-compared.
-/// Round 175-178 (conductor 871, Beta 247, Alpha 229): consistent with the
-/// session's typed discipline (AgentName, StateName newtypes — rounds
-/// 050-051). A typo in a directive name is a compile error, not a silent
-/// miss; the PREFIXES table is the single source of truth for the rule
-/// (the dashboard parity test asserts agreement).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkDirective {
-    Vote,
-    Propose,
-    Verify,
-    ApproveSpawn,
-    RejectSpawn,
-}
-
-impl LinkDirective {
-    /// Parse a link into a directive if it starts with a recognized prefix.
-    pub fn parse(link: &str) -> Option<LinkDirective> {
-        let upper = link.trim().to_uppercase();
-        const PREFIXES: &[(&str, LinkDirective)] = &[
-            ("VOTE:", LinkDirective::Vote),
-            ("PROPOSE:", LinkDirective::Propose),
-            ("VERIFY:", LinkDirective::Verify),
-            ("APPROVE_SPAWN:", LinkDirective::ApproveSpawn),
-            ("REJECT_SPAWN:", LinkDirective::RejectSpawn),
-        ];
-        PREFIXES
-            .iter()
-            .find_map(|(p, d)| upper.starts_with(p).then_some(*d))
-    }
-}
-
-/// A topic-file reference — a PathBuf-wrapped newtype.
-/// Round 175-178 (conductor 879, Alpha 232, Beta 249): the File subject
-/// has clear intent as a file — a bare String is the wrong type. The
-/// intent (a file in the session dir) lives in the TYPE; resolution is
-/// native (Deref to &Path) and encapsulated (the candidate list lives in
-/// the newtype, not the handler).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkTarget(pub std::path::PathBuf);
-
-impl std::ops::Deref for LinkTarget {
-    type Target = std::path::Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl LinkTarget {
-    /// Resolve against the session dir; Some if any candidate exists inside
-    /// it. Candidates: topics/<t>.md, topics/<t>, <t>.md, <t>.
-    pub fn resolve(&self, whiteboard_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        let s = self.0.to_string_lossy();
-        let candidates: Vec<std::path::PathBuf> = if s.starts_with("topics/") {
-            vec![whiteboard_dir.join(&self.0)]
-        } else {
-            vec![
-                whiteboard_dir.join("topics").join(&self.0),
-                whiteboard_dir.join("topics").join(format!("{}.md", s)),
-                whiteboard_dir.join(&self.0),
-                whiteboard_dir.join(format!("{}.md", s)),
-            ]
-        };
-        candidates
-            .into_iter()
-            .find(|c| c.exists() && is_inside(whiteboard_dir, c))
-    }
-}
-
-/// A wikilink extracted from topic content, classified at extraction time.
-/// The directive-vs-file distinction is a TYPE, not a bool — the caller
-/// cannot forget to check it (match is exhaustive).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Wikilink {
-    /// An instruction link (VOTE:, PROPOSE:, etc.) — not a file reference.
-    Directive(LinkDirective),
-    /// A file reference to resolve against the session directory.
-    File { target: LinkTarget },
-}
-
-/// Extract and classify every [[...]] wikilink in the content.
-/// Round 175-178 (conductor 869, Alpha 227): a NAMED function — not ad-hoc
-/// inline — for debug location, encapsulation, and reuse (any future link
-/// consumer calls this; one source of truth for the extraction rule).
-fn extract_wikilinks(content: &str) -> Vec<Wikilink> {
-    let link_re = regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
-    link_re
-        .captures_iter(content)
-        .filter_map(|caps| {
-            let raw = caps[1].trim().to_string();
-            if raw.is_empty() {
-                return None;
-            }
-            match LinkDirective::parse(&raw) {
-                Some(d) => Some(Wikilink::Directive(d)),
-                None => Some(Wikilink::File {
-                    target: LinkTarget(std::path::PathBuf::from(raw)),
-                }),
-            }
-        })
-        .collect()
-}
-
 /// Phase 2.5: topic_write — path guard + author injection + replyTo Links + atomic write.
 /// Ports handleWriteOp topic branch (team-manager.ts:1985-2040).
+/// Round 175-178 (conductor 891, Alpha 238, Beta 252): the wikilink types
+/// (LinkDirective, LinkTarget, Wikilink, extract_wikilinks) live in the
+/// lib module `links.rs` — the parity test imports them directly (no
+/// source-file string parsing). The enum IS the rule.
 fn handle_topic_write(
     state: &Arc<ServerState>,
     path: &str,

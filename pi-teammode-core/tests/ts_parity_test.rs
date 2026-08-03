@@ -166,51 +166,50 @@ fn ts_valid_transitions_match_rust_table() {
 }
 
 /// Round 175-178 (conductor 860, Alpha 224, Beta 245): the wikilink
-/// directive-skip rule must agree between Rust (item 8's write-time
-/// validator) and TS (dashboard.ts's linkRegex skip). TS and Rust can't
-/// share code — the parity test asserts the rule agreement, so a drift on
-/// EITHER side fails loudly (the shared-regex concern).
-/// Round 175-178 (conductor 891): the directive list is DERIVED from the
-/// canonical Rust PREFIXES table — no hardcoded third copy of the list (a
-/// duplicated list would silently drift when a directive is added).
+/// directive-skip rule must agree between Rust (the lib `links.rs`) and TS
+/// (dashboard.ts's linkRegex skip). TS and Rust can't share code — the
+/// parity test asserts the rule agreement, so a drift on EITHER side fails
+/// loudly.
+/// Round 175-178 (conductor 891, Alpha 238, Beta 252): the test iterates
+/// `LinkDirective::ALL` — the enum IS the rule; no hardcoded list, no
+/// source-file parsing. A sixth directive added to the enum is
+/// automatically in ALL and asserted against the dashboard.
 #[test]
 fn ts_directive_skip_matches_rust() {
-    // 1. Parse the canonical directive list from main.rs's LinkDirective
-    //    PREFIXES table — the single source of truth.
-    let rust_path = project_root()
-        .join("pi-teammode-core")
-        .join("src")
-        .join("main.rs");
-    let rust_src = std::fs::read_to_string(&rust_path)
-        .unwrap_or_else(|e| panic!("Cannot read {}: {}", rust_path.display(), e));
-    let anchor = rust_src
-        .find("const PREFIXES")
-        .expect("main.rs must contain the LinkDirective PREFIXES table (const PREFIXES)");
-    let block = &rust_src[anchor..anchor + 400];
-    // Each row is ("PREFIX:", LinkDirective::Variant) — extract the quoted
-    // PREFIX strings.
-    let prefix_re = regex::Regex::new(r#"\("([A-Z_]+):""#).unwrap();
-    let mut directives: Vec<String> = prefix_re
-        .captures_iter(block)
-        .map(|c| c[1].to_string())
-        .collect();
-    assert!(
-        !directives.is_empty(),
-        "PREFIXES table must contain at least one directive. Block: {}",
-        block
-    );
-    directives.sort();
+    use pi_teammode_core::links::LinkDirective;
 
-    // 2. Assert the TS dashboard's linkRegex skip rule contains exactly the
-    //    same directives (the canonical list — no hardcoded copy).
     let ts_path = project_root().join("dashboard.ts");
     let ts_src = std::fs::read_to_string(&ts_path)
         .unwrap_or_else(|e| panic!("Cannot read {}: {}", ts_path.display(), e));
-    for d in &directives {
+
+    // Every enum directive must be present in the dashboard's linkRegex
+    // skip rule (the two-way agreement, direction 1).
+    for d in LinkDirective::ALL {
+        let prefix = d.prefix();
         assert!(
-            ts_src.contains(d.as_str()),
-            "dashboard.ts linkRegex skip must contain the directive '{}' (from the canonical PREFIXES table)",
-            d
+            ts_src.contains(prefix),
+            "dashboard.ts linkRegex skip must contain the directive '{}' (from LinkDirective::ALL)",
+            prefix
         );
+    }
+
+    // Direction 2: the dashboard's skip rule must NOT list any directive
+    // outside the enum. Extract the ^(...) alternation prefixes from the
+    // skip regex and assert each is a known LinkDirective prefix.
+    let skip_re = regex::Regex::new(r"\^\(([^)]+)\)").unwrap();
+    let known: Vec<&str> = LinkDirective::ALL.iter().map(|d| d.prefix()).collect();
+    if let Some(caps) = skip_re.captures(&ts_src) {
+        for part in caps[1].split('|') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let bare = part.trim_end_matches(':').to_uppercase() + ":";
+            assert!(
+                known.contains(&bare.as_str()),
+                "dashboard.ts linkRegex skip lists '{}' which is not a LinkDirective prefix",
+                part
+            );
+        }
     }
 }
