@@ -411,6 +411,17 @@ impl WorkingSet {
         self.events.push(ev);
     }
 
+    /// The verification verdicts dedup per author (guidance 512 — the same
+    /// last-in-last-survives principle as the votes): an author's LATEST
+    /// verdict REPLACES the earlier — the quorum counts AUTHORS, never ops.
+    pub fn record_verdict(&mut self, agent: AgentName, action: VerifyAction) {
+        if let Some(slot) = self.verdicts.iter_mut().find(|(a, _)| *a == agent) {
+            slot.1 = action;
+        } else {
+            self.verdicts.push((agent, action));
+        }
+    }
+
     pub fn snapshot(&self) -> Vec<ConsensusEvent> {
         self.events.clone()
     }
@@ -533,16 +544,38 @@ fn run_active(session: TypedSession<ActiveTag>, rx: Receiver<MachineOp>, mut ctx
                 reply.send(ServerResponse::ok()).ok();
             }
             MachineOp::FinalCallAck { .. } => {
-                reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive);
+                reply_reject(
+                    &op,
+                    &mut ctx,
+                    ErrorCode::SessionNotActive,
+                    "Active",
+                    "the final_call has not been issued yet — wait for it.",
+                );
             }
             MachineOp::SummaryVerify { .. } => {
-                reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive);
+                reply_reject(
+                    &op,
+                    &mut ctx,
+                    ErrorCode::SessionNotActive,
+                    "Active",
+                    "the round has not converged yet — wait for the consensus.",
+                );
             }
             MachineOp::UserResponded { reply } => {
-                reply.send(reject(ErrorCode::SessionNotActive)).ok();
+                reply
+                    .send(reject(
+                        ErrorCode::SessionNotActive,
+                        "UserResponded rejected: the session is Active. The session is not waiting for the user.",
+                    ))
+                    .ok();
             }
             MachineOp::Reopen { reply } => {
-                reply.send(reject(ErrorCode::SessionNotActive)).ok();
+                reply
+                    .send(reject(
+                        ErrorCode::SessionNotActive,
+                        "Reopen rejected: the session is Active. The session is not complete.",
+                    ))
+                    .ok();
             }
         }
     }
@@ -644,9 +677,21 @@ fn run_awaiting_ack(
                 return run_active(session.round_voided(), rx, ctx);
             }
             MachineOp::Vote { .. } => {
-                reply_reject(&op, &mut ctx, ErrorCode::AckNotInPhase);
+                reply_reject(
+                    &op,
+                    &mut ctx,
+                    ErrorCode::AckNotInPhase,
+                    "AwaitingAck",
+                    "the acks are pending — use team_ack_final_call.",
+                );
             }
-            _ => reply_reject(&op, &mut ctx, ErrorCode::AckNotInPhase),
+            _ => reply_reject(
+                &op,
+                &mut ctx,
+                ErrorCode::AckNotInPhase,
+                "AwaitingAck",
+                "the acks are pending — use team_ack_final_call.",
+            ),
         }
     }
 }
@@ -667,7 +712,7 @@ fn run_converged(
                 comment: _,
                 reply,
             } => {
-                ctx.working_set.verdicts.push((agent, action));
+                ctx.working_set.record_verdict(agent, action);
                 reply.send(ServerResponse::ok()).ok();
                 // Guidance 363 + the inventory: the real-time push + the
                 // restored verify prompt (the agents are asked to verify).
@@ -694,7 +739,13 @@ fn run_converged(
                 );
                 return run_active(session.round_voided(), rx, ctx);
             }
-            _ => reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive),
+            _ => reply_reject(
+                &op,
+                &mut ctx,
+                ErrorCode::SessionNotActive,
+                "Converged",
+                "the summary is being written — wait for the verification phase.",
+            ),
         }
     }
 }
@@ -722,7 +773,7 @@ fn run_verifying(
                 comment: _,
                 reply,
             } => {
-                ctx.working_set.verdicts.push((agent, action));
+                ctx.working_set.record_verdict(agent, action);
                 reply.send(ServerResponse::ok()).ok();
                 session = match verify_step(session, &mut ctx) {
                     VerifyStep::Transition(next) => return next(rx, ctx),
@@ -745,7 +796,13 @@ fn run_verifying(
                 );
                 return run_active(session.round_voided(), rx, ctx);
             }
-            _ => reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive),
+            _ => reply_reject(
+                &op,
+                &mut ctx,
+                ErrorCode::SessionNotActive,
+                "Verifying",
+                "the summary is being verified — use team_summary_verify.",
+            ),
         }
     }
 }
@@ -878,7 +935,13 @@ fn run_waiting_for_user(
                     }
                 }
             }
-            _ => reply_reject(&op, &mut ctx, ErrorCode::SessionNotActive),
+            _ => reply_reject(
+                &op,
+                &mut ctx,
+                ErrorCode::SessionNotActive,
+                "WaitingForUser",
+                "the human's response is pending — wait.",
+            ),
         }
     }
 }
@@ -940,7 +1003,13 @@ fn run_complete(
                     }
                 }
             }
-            _ => reply_reject(&op, &mut ctx, ErrorCode::SessionComplete),
+            _ => reply_reject(
+                &op,
+                &mut ctx,
+                ErrorCode::SessionComplete,
+                "Complete",
+                "the round finished — wait for the conductor's reopen (execute → lock).",
+            ),
         }
     }
 }
@@ -974,16 +1043,33 @@ impl MachineCtx {
 
 // ── Helpers ─────────────────────────────────────────────────
 
-fn reject(code: ErrorCode) -> ServerResponse {
-    ServerResponse::error(
-        code,
-        "Operation not allowed in the current state",
-        true,
-        None,
-    )
+/// The op's display name (guidance 502 — the rejection messages name WHAT
+/// was attempted).
+fn op_name(op: &MachineOp) -> &'static str {
+    match op {
+        MachineOp::Vote { .. } => "Vote",
+        MachineOp::FinalCallAck { .. } => "Ack",
+        MachineOp::SummaryVerify { .. } => "Verification",
+        MachineOp::UserResponded { .. } => "UserResponded",
+        MachineOp::Reopen { .. } => "Reopen",
+        MachineOp::HumanGuidance { .. } => "HumanGuidance",
+    }
 }
 
-fn reply_reject(op: &MachineOp, ctx: &mut MachineCtx, code: ErrorCode) {
+/// The rejection message names WHAT (the op), WHY (the state), and WHAT TO
+/// DO (the remedy) — guidance 502: the vague "Operation not allowed" hid
+/// the reason and cost the conductor's tokens in the agents' retries.
+fn reject(code: ErrorCode, message: &str) -> ServerResponse {
+    ServerResponse::error(code, message, true, None)
+}
+
+fn reply_reject(
+    op: &MachineOp,
+    ctx: &mut MachineCtx,
+    code: ErrorCode,
+    state_desc: &str,
+    remedy: &str,
+) {
     let reply = match op {
         MachineOp::Vote { reply, .. }
         | MachineOp::FinalCallAck { reply, .. }
@@ -992,10 +1078,16 @@ fn reply_reject(op: &MachineOp, ctx: &mut MachineCtx, code: ErrorCode) {
         | MachineOp::Reopen { reply }
         | MachineOp::HumanGuidance { reply } => reply,
     };
-    // The rejection is visible: the agent's reply (typed code) + a status
-    // push to the conductor via the bridge.
+    let message = format!(
+        "{} rejected: the session is {}. {}",
+        op_name(op),
+        state_desc,
+        remedy
+    );
+    // The rejection is visible: the agent's reply (typed code + the
+    // specific message) + a status push to the conductor via the bridge.
     ctx.push_conductor(format!("status:op rejected: {}", code.wire()));
-    reply.send(reject(code)).ok();
+    reply.send(reject(code, &message)).ok();
 }
 
 enum VerifyOutcome {
@@ -1059,6 +1151,31 @@ fn verify_outcome(ctx: &MachineCtx) -> VerifyOutcome {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// Guidance 512: an author's repeated verification REPLACES the earlier
+    /// (last-in-last-survives) — the quorum counts AUTHORS, never ops. A
+    /// single author's repeats must never inflate the count.
+    #[test]
+    fn verdicts_dedup_per_author() {
+        let mut ws = WorkingSet::new(Round(1));
+        let gamma = AgentName::from("Gamma");
+        ws.record_verdict(gamma.clone(), crate::protocol::VerifyAction::Approved);
+        ws.record_verdict(gamma.clone(), crate::protocol::VerifyAction::Approved);
+        assert_eq!(
+            ws.verdicts.len(),
+            1,
+            "a repeated author's verdict must replace, not append"
+        );
+        assert_eq!(ws.verdicts[0].0, gamma);
+        assert_eq!(ws.verdicts[0].1, crate::protocol::VerifyAction::Approved);
+        // The last-in-last-survives: a later revision replaces the approval.
+        ws.record_verdict(gamma, crate::protocol::VerifyAction::RevisionNeeded);
+        assert_eq!(ws.verdicts.len(), 1);
+        assert_eq!(
+            ws.verdicts[0].1,
+            crate::protocol::VerifyAction::RevisionNeeded
+        );
+    }
 
     /// A minimal MachineCtx for the swap-invariant tests (seal vs guidance).
     fn ctx() -> (MachineCtx, tempfile::TempDir) {

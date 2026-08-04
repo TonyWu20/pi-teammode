@@ -277,6 +277,15 @@ function setupAgent(
       text: Type.String({ description: "Message" }),
     }),
     async execute(_id, params) {
+      // Guidance 499: the empty payload is a meaningless action (or a
+      // nudge-satisfying backdoor) — reject it visibly.
+      if (!params.text || !params.text.trim()) {
+        return {
+          content: [{ type: "text", text: "text is required and must be a non-empty string" }],
+          details: {},
+          isError: true,
+        };
+      }
       const ip = P.inboxPath(process.cwd(), sessionId, params.to);
       const dir = path.dirname(ip);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -333,6 +342,14 @@ function setupAgent(
     promptSnippet: "broadcast_message(text: string) — Send a message to all other teammates.",
     parameters: Type.Object({ text: Type.String({ description: "Message" }) }),
     async execute(_id, params) {
+      // Guidance 499: the empty broadcast is meaningless — reject it visibly.
+      if (!params.text || !params.text.trim()) {
+        return {
+          content: [{ type: "text", text: "text is required and must be a non-empty string" }],
+          details: {},
+          isError: true,
+        };
+      }
       const cfgPath = P.configPath(process.cwd(), sessionId);
       if (!fs.existsSync(cfgPath)) return { content: [{ type: "text", text: "Config not found." }], details: {} };
       const config = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
@@ -612,6 +629,14 @@ function setupAgent(
       content: Type.String({ description: "Full markdown content of the summary" }),
     }),
     async execute(_id: string, params: any) {
+      // Guidance 499: the empty summary is meaningless — reject it visibly.
+      if (!params.content || !params.content.trim()) {
+        return {
+          content: [{ type: "text", text: "content is required and must be a non-empty string" }],
+          details: {},
+          isError: true,
+        };
+      }
       // Path restriction: must resolve under the session directory (Gap 2 fix).
       const sessionDir = whiteboardDir;
       const resolved = path.resolve(sessionDir, params.path || "");

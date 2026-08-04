@@ -559,6 +559,18 @@ fn handle_whiteboard_write(
     content: &str,
     agent: &AgentName,
 ) -> Option<ServerResponse> {
+    // A2 (guidance 443): the empty write is a silent backdoor — it satisfied
+    // the nudge, was accepted (the extension guard checks the merged
+    // content, which never fails for the section merge), and changed
+    // nothing. The machine is the rustActive write path — reject it visibly.
+    if content.trim().is_empty() {
+        return Some(ServerResponse::error(
+            ErrorCode::ParseError,
+            "content is required and must be a non-empty string",
+            false,
+            None,
+        ));
+    }
     let whiteboard_path = state.whiteboard_dir.join("whiteboard.md");
     let existing = match fs::read_to_string(&whiteboard_path) {
         Ok(c) => c,
@@ -649,6 +661,16 @@ fn handle_topic_write(
     reply_to: Option<&str>,
     agent: &AgentName,
 ) -> Option<ServerResponse> {
+    // A2 (guidance 443): the empty topic write is meaningless — reject it
+    // visibly (the same backdoor class as the empty whiteboard write).
+    if content.trim().is_empty() {
+        return Some(ServerResponse::error(
+            ErrorCode::ParseError,
+            "content is required and must be a non-empty string",
+            false,
+            None,
+        ));
+    }
     let target = state.whiteboard_dir.join(path);
     // The lib-owned traversal guard (the duplication class is dead).
     if !pi_teammode_core::links::is_inside(&state.whiteboard_dir, &target) {
