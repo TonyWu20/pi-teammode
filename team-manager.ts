@@ -166,6 +166,28 @@ function syncConfigState(session: TeamSession, state: string): void {
   }
 }
 
+/** Guidance 486: the machine's pushes drive the UI — the footer status
+ * mirrors the setTeamState logic (the OPS.STATE handler's direct-apply must
+ * refresh it; the footer otherwise shows the last TS-side state). */
+function updateUiStatus(session: TeamSession, state: string): void {
+  if (!conductorCtx) return;
+  if (state === "forming" || state === "complete" || state === "stopped") {
+    conductorCtx.ui.setStatus("teammode", undefined);
+  } else {
+    const suffix =
+      state === "executing"
+        ? ` · implementer: ${session.designatedImplementer || "?"}`
+        : "";
+    conductorCtx.ui.setStatus(
+      "teammode",
+      conductorCtx.ui.theme.fg(
+        "accent",
+        `👥 ${session.agents.length} agents · ${state}${suffix}`,
+      ),
+    );
+  }
+}
+
 export function applyStateToolRestrictions(state: string): void {
   if (!conductorApi?.getActiveTools || !conductorApi?.setActiveTools) return;
   try {
@@ -614,7 +636,7 @@ async function handleChanges(
     for (let i = 1; i < session.agents.length; i++) {
       writeInbox(session, session.agents[i].name, {
         from: "conductor",
-        text: `Alpha has written the summary at \`${session.whiteboardDir}/${summaryFile}\`. Please verify it using the **team_summary_write** tool:\n\n- \`team_summary_write({ action: "approved", comment: "..." })\` — if accurate and complete\n- \`team_summary_write({ action: "revision_needed", comment: "<specific issue>" })\` — if changes are needed`,
+        text: `Alpha has written the summary at \`${session.whiteboardDir}/${summaryFile}\`. Please verify it using the **team_summary_verify** tool:\n\n- \`team_summary_verify({ action: "approved", comment: "..." })\` — if accurate and complete\n- \`team_summary_verify({ action: "revision_needed", comment: "<specific issue>" })\` — if changes are needed`,
         timestamp: new Date().toISOString(),
         read: false,
       });
@@ -2494,6 +2516,7 @@ function connectConductorChannel(session: TeamSession): void {
             session.state = lastTo as TeamState;
             applyStateToolRestrictions(lastTo);
             syncConfigState(session, lastTo);
+            updateUiStatus(session, lastTo);
             updateWhiteboardStatus(session, lastTo);
           } else {
             try {
@@ -2533,6 +2556,7 @@ function connectConductorChannel(session: TeamSession): void {
         // validation — the resync could be REJECTED), the statusbar + the
         // tool gates track the machine, and the state-driven prompts fire.
         if (msg.op === OPS.STATE && typeof msg.to === "string") {
+          const prevState = session.state;
           session.state = msg.to as TeamState;
           if (typeof msg.round === "number") {
             // The transition pushes carry the machine's round (the 363 fix);
@@ -2543,6 +2567,21 @@ function connectConductorChannel(session: TeamSession): void {
           applyStateToolRestrictions(msg.to);
           syncConfigState(session, msg.to);
           updateWhiteboardStatus(session, msg.to);
+          // Guidance 486: the pushes drive the UI — the footer status + the
+          // superseding toasts. The "state:" path is dead under rust-primary
+          // (the machine emits OPS.STATE); without these the stale "Agents
+          // are verifying" toast and the stale footer persist.
+          updateUiStatus(session, msg.to);
+          if (msg.to === "complete") {
+            notifyDiscussionComplete(session);
+          } else if (msg.to === "active" && prevState === "complete") {
+            if (conductorCtx) {
+              conductorCtx.ui.notify(
+                `Team ${session.id}: Active — discussion resumed.`,
+                "info",
+              );
+            }
+          }
           continue;
         }
         if (msg.op === OPS.CONDUCTOR_NOTIFY) {

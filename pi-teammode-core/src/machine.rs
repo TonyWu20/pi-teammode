@@ -311,7 +311,7 @@ impl MachineCtx {
         let round = self.working_set.round.0;
         for agent in &self.agents {
             if let Err(e) = self.inbox_writer.append(agent, &format!(
-                "The summary for round {round} is written. Please verify it using the team_summary_write tool (approved if accurate and complete, revision_needed if changes are required)."
+                "The summary for round {round} is written. Please verify it using the team_summary_verify tool (approved if accurate and complete, revision_needed if changes are required)."
             )) {
                 tracing::error!(target = "teammode", error = %e, "verify prompt inbox write failed");
             }
