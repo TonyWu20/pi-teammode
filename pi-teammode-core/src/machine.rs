@@ -306,7 +306,7 @@ impl MachineCtx {
 
     /// The behavioral inventory's restored verify prompt: on the Verifying
     /// entry, the agents are asked to verify the summary with
-    /// team_summary_write (the old 572-595 behavior).
+    /// team_summary_verify (the old 572-595 behavior, restored).
     fn verify_prompt(&self) {
         let round = self.working_set.round.0;
         for agent in &self.agents {
