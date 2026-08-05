@@ -26,9 +26,13 @@
         buildInputs = [
           rust-toolchain
           pkgs.nodejs
+          # Round 2 (contract 3): the built binary on PATH inside `nix
+          # develop` — the extension's `which pi-teammode-core` discovery
+          # tier works for nix users without any cargo build ceremony.
+          self.packages.${system}.pi-teammode-core
         ];
         shellHook = ''
-          echo "pi-teammode dev: rustc $(rustc --version) | node $(node --version)"
+          echo "pi-teammode dev: rustc $(rustc --version) | node $(node --version) | core $(pi-teammode-core --version)"
         '';
       };
 
@@ -36,10 +40,28 @@
         pname = "pi-teammode-core";
         version = "0.1.0";
         src = ./pi-teammode-core;
-        cargoHash = "sha256-is1ZZ+quUoFs5QqkC1sBTIcZjW+qIWSFhbfLHC2U2v0=";
+        # Round 2 (contract 3): RECOMPUTED 2026-08-05 — the 10-dep
+        # Cargo.lock's vendor hash (verified via the nix build flow).
+        cargoHash = "sha256-EzwoF2mJe9SrRhklGTp3CLLsV0BELn8Pnu0DARMrx40=";
+        # The check gate runs INSIDE the package's checkPhase — the only
+        # sandbox context with the vendored deps available (a bare
+        # runCommand check has no cargo registry; `--offline` then fails
+        # to resolve). Every `nix build` therefore runs the tests.
+        checkPhase = ''
+          cargo test --locked --offline
+          cargo clippy --all-targets -- -D warnings
+          cargo fmt --check
+        '';
         meta.platforms = pkgs.lib.platforms.unix;
       };
 
       packages.default = self.packages.${system}.pi-teammode-core;
+
+      # Round 2 (contract 3): the reproducible test gate — `nix flake
+      # check` builds the package, which runs the checkPhase (cargo test +
+      # clippy -D warnings + fmt --check). The durable fix for the
+      # recurring cargoHash breakage: a dependency change now fails the
+      # gate loudly instead of silently breaking `nix build`.
+      checks.default = self.packages.${system}.pi-teammode-core;
     });
 }
