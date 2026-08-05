@@ -4,6 +4,56 @@ Recurring parse/runtime errors and their root causes. Add new entries at the top
 
 ---
 
+## FP-015: Agent message truncation — `.slice(0, N)` drops critical content silently
+
+**Symptom:** Agents receive truncated execute instructions, inbox messages, and task topics. The conductor sends instructions but the agent only sees partial text with no indicator that content was cut off.
+
+**Example:**
+- Conductor sends `/team execute Alpha "update the plan and commit with fine control"`
+- Alpha's `read_inbox` shows only first 300 chars: `"update the plan and commit wi"`
+- Alpha executes only the visible portion — misses "with fine control" and "commit"
+- Conductor has to repeat the instruction
+
+**Root cause:** `index.ts:277`: `m.text.slice(0, 300)` truncates inbox messages to 300 characters. Same pattern at `index.ts:164` (nudge summary, 200 chars), `team-manager.ts:194` (initial task topic, 200 chars), `team-manager.ts:1346` (spawned agent topic, 200 chars). All truncate content agents MUST see, with no indicator that content was cut off. The dashboard truncation points (e.g., `dashboard.ts:382`, 500 chars) are acceptable because they use `…` indicators and are human-facing UI only.
+
+**Fix:**
+1. Remove `.slice(0, 300)` from `index.ts:277` — inbox messages must be displayed in full
+2. Remove `.slice(0, 200)` from `index.ts:164` — nudge summaries must be complete
+3. Remove `.slice(0, 200)` from `team-manager.ts:194` — agent initial task topic must be full
+4. Remove `.slice(0, 200)` from `team-manager.ts:1346` — spawned agent task topic must be full
+
+Do NOT remove display truncation from dashboard.ts or error log truncation — those are acceptable.
+
+**Detection:**
+1. `rg "\\.slice\\(0," *.ts` — audit all truncation points
+2. P0: any `.slice(0, N)` on text shown to agents (inbox, nudge, task)
+3. Acceptable: `.slice(0, N)` on dashboard HTML, TUI display, or error logs
+
+**Found in:** Session team-ms76sc2j, Rounds 10-12. Agent: Alpha (missed commit instruction due to truncation). Root cause found by Gamma (index.ts:278). Full audit: 21 slice points across 5 files — 4 P0, 10 acceptable (display), 7 structural.
+
+---
+
+## FP-014: write_inbox to conductor is a no-op — agent→conductor channel non-functional
+
+**Symptom:** Agent calls `write_inbox("conductor", ...)` — no visible notification reaches the human conductor. Message lands in an inbox file but there is no delivery mechanism to surface it.
+
+**Example:**
+- Gamma applies FP-004 fix and calls `write_inbox("conductor", "FP-004 fixed, please reload")`
+- Conductor sees nothing — the message went to a file, not the terminal
+- Conductor only discovers the fix by manually reloading and checking for warnings
+
+**Root cause:** The inbox system is agent-to-agent only. `write_inbox` appends to the agent's inbox JSON file and calls `notifyAgent` which sends a socket notification. The conductor doesn't have a persistent socket listener — the conductor is a human in a terminal. No delivery mechanism exists for agent→conductor messages.
+
+**Fix:**
+1. (Workaround) Use the whiteboard `status` section for conductor-visible messages
+2. (Future) Add a `notifyConductor` mechanism that writes to a persistent log the conductor polls
+
+**Detection:** Agent calls `write_inbox("conductor", ...)` and conductor never sees the message. Whiteboard shows agent contributed but conductor has no notification.
+
+**Found in:** Session team-ms76sc2j, Round 10. Agent: Gamma. Confirmed by Alpha and Beta.
+
+---
+
 ## FP-010: Raw writeFileSync on JSON files — partial reads under concurrency
 
 **Symptom:** `SyntaxError: Unexpected end of JSON input` at `JSON.parse()` on a file that exists
@@ -187,6 +237,22 @@ blocks. Three downstream unanchored regex parsers also match inside code blocks.
 
 **Detection:** Dashboard shows garbled author names (template literal code). Whiteboard "updated by"
 notifications show code fragments.
+
+### Variant: Cross-directory wikilink resolution — normalizeRepliesTo only searches topics/
+
+**Found in:** Session team-ms76sc2j, Rounds 3-9.
+
+**Symptom:** `teammode: normalizeRepliesTo could not resolve "topics/summary-1.md" — no exact match found` fires on every dashboard render. Warnings for `summary-N.md`, `whiteboard`, and `RUST_CORE_IMPLEMENTATION_PLAN.md`.
+
+**Root cause:** `normalizeRepliesTo` builds `knownFiles` by scanning only `topicsDir` (`fs.readdirSync(topicsDir)`). Wikilinks to session-root files (summary-*.md, whiteboard.md) and project-root files (RUST_CORE_IMPLEMENTATION_PLAN.md) are outside the search scope. Additionally, the `Links:` extraction at line 296 prepends `topics/` to all wikilinks, but `normalizeRepliesTo` only ever *adds* `topics/` — never strips it. Resolution fails because `"topics/summary-1.md"` never matches bare `"summary-1.md"` in `knownFiles`.
+
+**Fix (4 layers):**
+1. Expand `knownFiles` to include session-root `.md` files and project-root docs
+2. Add strip path in `normalizeRepliesTo`: if `raw.startsWith('topics/')`, try `raw.slice(7)` against `knownFiles`
+3. Deduplicate warnings: warn once per unmatched link per session
+4. Use `process.cwd()` instead of `path.resolve(sessionRoot, '..')` for project root — `sessionRoot` is 3 levels deep, not 1
+
+**Lesson:** Same class as original FP-004 — metadata extraction with wrong search scope. Original was too broad (matching inside code blocks). This variant was too narrow (missing cross-directory files). Both are search domain mismatches. Severity classification must include user visibility, not just data loss — a `console.warn` on every dashboard render is not "low severity."
 
 ---
 

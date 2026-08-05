@@ -12,6 +12,20 @@ export function teamSessionsDir(cwd: string): string {
   return path.join(cwd, CONFIG_DIR_NAME, "team-sessions");
 }
 
+/** Rust-activation marker (Round 39-41): presence = force-on PIN (round 2 —
+ * the default is capability-based; the marker is an explicit override for
+ * edge cases). `/team rust on` writes it, `/team rust off` deletes it. */
+export function rustMarkerPath(cwd: string): string {
+  return path.join(teamSessionsDir(cwd), ".rust-active");
+}
+
+/** Rust opt-out marker (round 2, contract 6): presence = force-off — the
+ * emergency escape hatch. `/team rust off` writes it, `/team rust on`
+ * deletes it. Exactly one explicit marker exists at any time. */
+export function rustOffPath(cwd: string): string {
+  return path.join(teamSessionsDir(cwd), ".rust-off");
+}
+
 /** One team session directory */
 export function sessionDir(cwd: string, sessionId: string): string {
   return path.join(teamSessionsDir(cwd), sessionId);
@@ -76,6 +90,11 @@ export function runtimeStatusPath(
 /** Session config (JSON — team metadata) */
 export function configPath(cwd: string, sessionId: string): string {
   return path.join(sessionDir(cwd, sessionId), "config.json");
+}
+
+/** Persistent error audit log (append-only JSONL) */
+export function errorsJsonlPath(cwd: string, sessionId: string): string {
+  return path.join(sessionDir(cwd, sessionId), "errors.jsonl");
 }
 
 /** Agent PID file — track process for cleanup */

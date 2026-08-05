@@ -13,9 +13,24 @@
 import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { TeamSession } from "./types.ts";
+import { type TeamSession, RecoveryHint } from "./types.ts";
+import { logError } from "./errors.ts";
+import { writeFileAtomic } from "./whiteboard.ts";
 
 const DEFAULT_PORT = 3456;
+
+// Round 174-178 (Alpha 212, Gamma 310): the normalizeRepliesTo warn-once
+// dedup was a per-render Set (fresh every buildDashboardData pass), so a
+// broken wikilink re-warned on every render/restart — the conductor saw the
+// normalize error "AGAIN". Persist the dedup module-level, keyed by session:
+// warn ONCE per unmatched link per session, forever.
+const unmatchedWarnsBySession = new Map<string, Set<string>>();
+
+// Round 2 (contract 8): the orphan warning's warn-once-per-session dedup —
+// the same pattern as unmatchedWarnsBySession. Without it, every dashboard
+// rebuild re-warns the same orphan topics (the literal "I am flooded" —
+// the 018 class).
+const orphanWarnsBySession = new Map<string, Set<string>>();
 
 // ── Helpers ─────────────────────────────────────────────────
 
@@ -51,6 +66,12 @@ function readConsensusFile(session: TeamSession): any {
       const votes = [...latestPerAgent.values()];
       return { votes, spawnProposals: [], openQuestions: [], decisions: [] };
     } catch {
+      logError(process.cwd(), session.id, {
+        code: "DASHBOARD_CONSENSUS_JSONL_PARSE",
+        message: "Failed to parse consensus.jsonl for dashboard",
+        recovery: RecoveryHint.Correct,
+        context: "readConsensusFile",
+      });
       return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
     }
   }
@@ -61,6 +82,12 @@ function readConsensusFile(session: TeamSession): any {
       fs.readFileSync(path.join(session.whiteboardDir, "consensus.json"), "utf-8"),
     );
   } catch {
+    logError(process.cwd(), session.id, {
+      code: "DASHBOARD_CONSENSUS_JSON_PARSE",
+      message: "Failed to parse legacy consensus.json for dashboard",
+      recovery: RecoveryHint.Correct,
+      context: "readConsensusFile",
+    });
     return { votes: [], spawnProposals: [], openQuestions: [], decisions: [] };
   }
 }
@@ -69,8 +96,12 @@ function readFileContents(session: TeamSession, relativePath: string): string {
   try {
     return fs.readFileSync(path.join(session.whiteboardDir, relativePath), "utf-8");
   } catch (err) {
-    // P1-2: Log file read failures instead of silent empty string
-    console.warn(`teammode: cannot read file:`, err);
+    logError(process.cwd(), session.id, {
+      code: "DASHBOARD_READ_FILE_FAILED",
+      message: `Cannot read ${relativePath}: ${String(err)}`,
+      recovery: RecoveryHint.Retry,
+      context: "readFileContents",
+    });
     return "";
   }
 }
@@ -250,7 +281,7 @@ function buildDashboardData(session: TeamSession): any {
       const selfRefRe = new RegExp(`\\*\\*Links\\*\\*: \\[\\[${escapeRegex(topicFilePath)}\\]\\]`);
       if (selfRefRe.test(content)) {
         content = content.replace(selfRefRe, "");
-        fs.writeFileSync(path.join(topicsDir, file), content);
+        writeFileAtomic(path.join(topicsDir, file), content);
       }
       // P2-1: Auto-heal topic files missing Author metadata header
       if (!/^\*\*Author\*\*:/m.test(content)) {
@@ -258,19 +289,20 @@ function buildDashboardData(session: TeamSession): any {
         if (headingMatch) {
           const agentName = headingMatch[1];
           const healed = `**Author**: ${agentName}\n**Created**: ${new Date().toISOString()}\n\n${content}`;
-          fs.writeFileSync(path.join(topicsDir, file), healed);
+          writeFileAtomic(path.join(topicsDir, file), healed);
           content = healed;
-          console.warn(`teammode: auto-healed missing metadata for ${file}`);
         }
       }
-      const titleMatch = content.match(/^#{1,2}\s+(.+)$/m);
+      // Strip code blocks before metadata extraction (FP-004: regex inside code blocks)
+      const contentWithoutCode = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`]+`/g, '');
+      const titleMatch = contentWithoutCode.match(/^#{1,2}\s+(.+)$/m);
       // P0-6: Anchor to line-start to prevent matching inside code blocks
-      const authorMatch = content.match(/^\*\*Author\*\*:\s*(.+)/m);
-      const createdMatch = content.match(/^\*\*Created\*\*:\s*(.+)/m);
-      const repliesMatch = content.match(/\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/);
+      const authorMatch = contentWithoutCode.match(/^\*\*Author\*\*:\s*(.+)/m);
+      const createdMatch = contentWithoutCode.match(/^\*\*Created\*\*:\s*(.+)/m);
+      const repliesMatch = contentWithoutCode.match(/^\*\*Replies to\*\*:\s*\[\[([^\]]+)\]\]/m);
       let repliesTo: string | null = repliesMatch?.[1] || null;
       if (!repliesTo) {
-        const linksMatch = content.match(/\*\*Links\*\*:\s*\[\[([^\]]+)\]\]/);
+        const linksMatch = contentWithoutCode.match(/^\*\*Links\*\*:\s*\[\[([^\]]+)\]\]/m);
         if (linksMatch) {
           const link = linksMatch[1];
           repliesTo = link.startsWith('topics/') ? link : `topics/${link}`;
@@ -281,22 +313,54 @@ function buildDashboardData(session: TeamSession): any {
       const allTopicFiles = fs.existsSync(topicsDir)
         ? fs.readdirSync(topicsDir).filter((f: string) => f.endsWith(".md")).map((f: string) => `topics/${f}`)
         : [];
-      const topicFileSet = new Set(allTopicFiles);
+      // FP-004 fix: also include session-root .md files (summary-N.md, whiteboard.md) and project-root docs
+      const sessionRoot = path.dirname(topicsDir);
+      let sessionFiles: string[] = [];
+      if (fs.existsSync(sessionRoot)) {
+        sessionFiles = fs.readdirSync(sessionRoot)
+          .filter((f: string) => f.endsWith(".md") && !f.startsWith("."))
+          .map((f: string) => f);
+      }
+      // projectRoot = process.cwd() IS the project root for pi extensions.
+      // path.resolve(sessionRoot, '..') goes to .pi/team-sessions/ — 2 levels too shallow.
+      const projectRoot = process.cwd();
+      const projectFiles = ["RUST_CORE_IMPLEMENTATION_PLAN.md"]
+        .filter((f: string) => fs.existsSync(path.join(projectRoot, f)));
+      const knownFiles = new Set([...allTopicFiles, ...sessionFiles, ...projectFiles]);
+      // Round 174-178 (Alpha 212): warn once per unmatched link per session
+      // — persisted module-level (was a per-render Set that re-warned on
+      // every dashboard restart).
+      let unmatchedWarns = unmatchedWarnsBySession.get(session.id);
+      if (!unmatchedWarns) {
+        unmatchedWarns = new Set<string>();
+        unmatchedWarnsBySession.set(session.id, unmatchedWarns);
+      }
       function normalizeRepliesTo(raw: string | null): string | null {
         if (!raw) return null;
         // Exact match
-        if (topicFileSet.has(raw)) return raw;
-        // Try with topics/ prefix
+        if (knownFiles.has(raw)) return raw;
+        // Try knownFiles with topics/ prefix
         const prefixed = raw.startsWith('topics/') ? raw : `topics/${raw}`;
-        if (topicFileSet.has(prefixed)) return prefixed;
+        if (knownFiles.has(prefixed)) return prefixed;
+        // Strip topics/ prefix and try bare filename.
+        // Line 296 prepends topics/ to all wikilinks, but knownFiles has session files
+        // (summary-N.md, whiteboard.md) and project files as bare names without prefix.
+        if (raw.startsWith('topics/')) {
+          const stripped = raw.slice(7);
+          if (knownFiles.has(stripped)) return stripped;
+          if (!stripped.endsWith('.md') && knownFiles.has(stripped + '.md')) return stripped + '.md';
+        }
         // Try appending .md
         if (!raw.endsWith('.md')) {
-          if (topicFileSet.has(raw + '.md')) return raw + '.md';
+          if (knownFiles.has(raw + '.md')) return raw + '.md';
           const withPrefixAndMd = `topics/${raw}.md`;
-          if (topicFileSet.has(withPrefixAndMd)) return withPrefixAndMd;
+          if (knownFiles.has(withPrefixAndMd)) return withPrefixAndMd;
         }
-        // Case-insensitive partial match (last resort) — P1-3: warn and return null instead of silently matching
-        console.warn(`teammode: normalizeRepliesTo could not resolve "${raw}" — no exact match found`);
+        // Warn once per unmatched link, then silence
+        if (!unmatchedWarns.has(raw)) {
+          unmatchedWarns.add(raw);
+          console.warn(`teammode: normalizeRepliesTo could not resolve "${raw}" — no exact match found`);
+        }
         return null;
       }
       repliesTo = normalizeRepliesTo(repliesTo);
@@ -355,7 +419,7 @@ function buildDashboardData(session: TeamSession): any {
   }
 
   // Compute topic depths via BFS from root topics
-  computeDepths(topics);
+  computeDepths(topics, session.id);
 
   // Read summary
   let summary = "";
@@ -397,7 +461,7 @@ function buildDashboardData(session: TeamSession): any {
   };
 }
 
-function computeDepths(topics: TopicData[]): void {
+function computeDepths(topics: TopicData[], sessionId: string): void {
   // Build lookup
   const byFile = new Map<string, TopicData>();
   for (const t of topics) byFile.set(t.file, t);
@@ -433,9 +497,22 @@ function computeDepths(topics: TopicData[]): void {
   // Any remaining topics (cycles, etc.) get depth 0
   for (const t of topics) {
     if (!visited.has(t.file)) {
-      // P1-7: Warn about orphan topics not reached by BFS
+      // P1-7 + round-2 contract 8: warn about orphan topics not reached
+      // by BFS — with the SAME warn-once-per-session dedup as
+      // normalizeRepliesTo (the unmatchedWarnsBySession pattern). Without
+      // it, every dashboard rebuild re-warns the same orphans — the
+      // literal "I am flooded" (the 018 class).
       if (t.repliesTo) {
-        console.warn(`teammode: orphan topic ${t.file} — repliesTo "${t.repliesTo}" not found in thread tree`);
+        let orphanWarns = orphanWarnsBySession.get(sessionId);
+        if (!orphanWarns) {
+          orphanWarns = new Set<string>();
+          orphanWarnsBySession.set(sessionId, orphanWarns);
+        }
+        const key = `${t.file}->${t.repliesTo}`;
+        if (!orphanWarns.has(key)) {
+          orphanWarns.add(key);
+          console.warn(`teammode: orphan topic ${t.file} — repliesTo "${t.repliesTo}" not found in thread tree`);
+        }
       }
       t.depth = 0;
     }
@@ -1511,10 +1588,37 @@ function renderSummary(d) {
         '<div class="summary-rendered" style="padding:8px">' + renderMd(d.roundSummaries[r]) + '</div></details>';
     }
   }
+  // Save open/closed state of round summary details before DOM rebuild
+  var openRounds = [];
+  var detailsEls = pane.querySelectorAll('details');
+  for (var di = 0; di < detailsEls.length; di++) {
+    if (detailsEls[di].hasAttribute('open')) {
+      var sm = detailsEls[di].querySelector('summary');
+      if (sm) {
+        var rm = sm.textContent.match(/Round\s+(\d+)/);
+        if (rm) openRounds.push(rm[1]);
+      }
+    }
+  }
+
   if (!html) {
     pane.innerHTML = '<span class="empty-state">No summary yet.</span>';
   } else {
     pane.innerHTML = html;
+  }
+
+  // Restore open state of matching round details
+  if (openRounds.length > 0) {
+    var newDetails = pane.querySelectorAll('details');
+    for (var nd = 0; nd < newDetails.length; nd++) {
+      var ns = newDetails[nd].querySelector('summary');
+      if (ns) {
+        var nrm = ns.textContent.match(/Round\s+(\d+)/);
+        if (nrm && openRounds.indexOf(nrm[1]) >= 0) {
+          newDetails[nd].setAttribute('open', '');
+        }
+      }
+    }
   }
 }
 

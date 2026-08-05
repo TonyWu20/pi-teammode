@@ -68,9 +68,23 @@ export interface Decision {
 
 export type ConsensusEvent =
   | { type: "round_start"; round: number; ts: number }
-  | { type: "vote"; round: number; agent: string; vote: "converged" | "needs_discussion"; reason?: string; ts: number }
+  | {
+      type: "vote";
+      round: number;
+      agent: string;
+      vote: "converged" | "needs_discussion";
+      reason?: string;
+      ts: number;
+    }
   | { type: "final_call"; round: number; ts: number }
-  | { type: "consensus_reached"; round: number; outcome: "converged" | "needs_discussion"; voters: string[]; summaryTs?: number; ts: number }
+  | {
+      type: "consensus_reached";
+      round: number;
+      outcome: "converged" | "needs_discussion";
+      voters: string[];
+      summaryTs?: number;
+      ts: number;
+    }
   | { type: "execution_begin"; agent: string; ts: number }
   | { type: "execution_end"; agent: string; ts: number };
 
@@ -102,6 +116,62 @@ export type TeamState =
   | "complete" // done
   | "stopped"; // human stopped
 
+// ── Error handling contract (Phase 0 item #1) ──────────────
+
+/** Recovery strategy classification for every error path. */
+export enum RecoveryHint {
+  /** Auto-retry with exponential backoff — transient failure. */
+  Retry = "retry",
+  /** Agent can correct its input and retry — invalid params, bad format. */
+  Correct = "correct",
+  /** Escalate to conductor — systemic issue, human attention needed. */
+  Escalate = "escalate",
+  /** Unrecoverable — session cannot continue in current state. */
+  Fatal = "fatal",
+}
+
+/** Discriminated result type — convention-based in TS, compiler-enforced in Rust (Phase 1). */
+export type SafeResult<T> =
+  | { ok: true; value: T }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      recovery: RecoveryHint;
+      suggestion?: string;
+    };
+
+/** Structured error for agent-facing socket responses. */
+export interface TeamError {
+  code: string;
+  message: string;
+  recoverable: boolean;
+  suggestion?: string;
+}
+
+/** Thrown by setTeamState on invalid state transitions (Phase 0 item #2). */
+export class TransitionError extends Error {
+  constructor(
+    public readonly from: TeamState,
+    public readonly to: TeamState,
+  ) {
+    super(`Invalid state transition: ${from} → ${to}`);
+    this.name = "TransitionError";
+  }
+}
+
+/** Entry in the persistent error audit log (errors.jsonl). */
+export interface ErrorLogEntry {
+  ts: number; // unix ms
+  code: string;
+  message: string;
+  recovery: RecoveryHint;
+  context: string; // function or operation name
+  agent?: string; // affected agent, if any
+  sessionId: string;
+  suggestion?: string;
+}
+
 export interface TeamSession {
   id: string;
   startedAt: number;
@@ -113,6 +183,14 @@ export interface TeamSession {
   lastWhiteboardUpdate: number;
   activeAgent: string | null; // currently composing agent (simple mutex)
   designatedImplementer: string | null; // agent with edit permission during executing state
+  /** Phase 3 rewiring: if true, the Rust core owns write.sock (primary). */
+  rustActive?: boolean;
+  /** Phase 3 rewiring: the machine's current round, from the durable mark
+   * (the resync) or the real-time transition pushes (the 363 state events) —
+   * never derived from the best-effort audit projection. */
+  round?: number;
+  /** Phase 3 rewiring: the spawned Rust child process (if primary). */
+  rustCore?: import("node:child_process").ChildProcess;
   /** Monotonic timestamp for watcher suppression (process.hrtime.bigint). Immune to NTP skew. */
   watcherSuppressUntil?: bigint;
 }
@@ -149,19 +227,21 @@ export const ROLE_DEFAULTS: Record<
   { modelHint: string; thinkingLevel: string; description: string }
 > = {
   thinker: {
-    modelHint: "deepseek/deepseek-v4-pro",
-    thinkingLevel: "high",
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "xhigh",
     description: "Deep analyst: researches, analyzes, and proposes solutions",
   },
   critic: {
-    modelHint: "deepseek/deepseek-v4-pro",
-    thinkingLevel: "high",
-    description: "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
+    modelHint: "deepseek/deepseek-v4-flash",
+    thinkingLevel: "xhigh",
+    description:
+      "Critical reviewer: challenges assumptions, finds flaws, offers constructive feedback",
   },
   executor: {
     modelHint: "deepseek/deepseek-v4-flash",
-    thinkingLevel: "medium",
-    description: "Executor: validates ideas by running code, tests, and gathering data",
+    thinkingLevel: "xhigh",
+    description:
+      "Executor: validates ideas by running code, tests, and gathering data",
   },
 };
 

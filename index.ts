@@ -19,11 +19,13 @@ import { spawnSync } from "node:child_process";
 import { createConnection } from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder } from "@earendil-works/pi-coding-agent";
-import { Container, Text } from "@earendil-works/pi-tui";
+import { Container, Input, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import * as P from "./paths.ts";
 import { writeFileAtomic } from "./whiteboard.ts";
 import type { TeamSession, TeamState } from "./types.ts";
+import { RecoveryHint } from "./types.ts";
+import { logError, classifyError } from "./errors.ts";
 
 // Footer is now handled by starship-statusline extension
 
@@ -68,41 +70,133 @@ function setupAgent(
   // ── Socket helper for coordinator communication ─────
   const sockPath = path.join(whiteboardDir, "write.sock");
 
+  // Option C (Round 44): ONE persistent authenticated connection carries
+  // BOTH ops and push notifications. Serialized per-agent (one op at a time)
+  // — no correlation ids needed on the wire; the data handler routes by shape:
+  //   {op:"notify"} → inbox push
+  //   otherwise      → response to the pending op
+  let opsConnection: ReturnType<typeof createConnection> | null = null;
+  let opsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let opsBuf = "";
+  // FIFO queue: serializes ops per-agent without dropping concurrent calls.
+  type PendingOp = {
+    resolve: (v: any) => void;
+    reject: (e: any) => void;
+    timeout: ReturnType<typeof setTimeout>;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  };
+  let pendingOps: PendingOp[] = [];
+
+  function clearPendingOps(err: Error): void {
+    const queue = pendingOps;
+    pendingOps = [];
+    for (const p of queue) {
+      clearTimeout(p.timeout);
+      if (p.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+      p.reject(err);
+    }
+  }
+
+  function ensureOpsConnection(): void {
+    if (opsConnection && !opsConnection.destroyed) return;
+    const sock = createConnection(sockPath);
+    opsConnection = sock;
+    opsBuf = "";
+    sock.on("connect", () => {
+      // Subscribe once — identity is bound to this persistent connection.
+      // A1 fix: only this authenticated connection can act as the agent.
+      sock.write(JSON.stringify({ op: "subscribe", agent: agentName }) + "\n");
+    });
+    sock.on("data", (data: Buffer) => {
+      opsBuf += data.toString();
+      let nl: number;
+      while ((nl = opsBuf.indexOf("\n")) !== -1) {
+        const line = opsBuf.slice(0, nl);
+        opsBuf = opsBuf.slice(nl + 1);
+        if (!line.trim()) continue;
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch (err) {
+          logError(process.cwd(), sessionId, {
+            code: "SOCKET_PARSE_FAILED",
+            message: `Unparseable socket data: ${String(data).slice(0, 100)}`,
+            recovery: RecoveryHint.Correct,
+            context: "ensureOpsConnection",
+            agent: agentName,
+          });
+          continue;
+        }
+        if (msg.op === "notify") {
+          deliverInbox("⚡socket");
+        } else {
+          const p = pendingOps.shift();
+          if (p) {
+            clearTimeout(p.timeout);
+            if (p.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+            // Round 155/156 (conductor 697/709): the false-success bug. The
+            // server's {ok:false} responses were resolved as success — every
+            // tool reported victory while the server recorded nothing. Reject
+            // on ok:false so tools surface the server's truth (one-tool,
+            // one-usage, end-to-end).
+            if (msg && msg.ok === false) {
+              p.reject(new Error(msg.message || msg.code || "server error"));
+            } else {
+              p.resolve(msg);
+            }
+          }
+        }
+      }
+    });
+    const reconnect = () => {
+      opsConnection = null;
+      // In-flight + queued ops fail visibly (retryable) on disconnect
+      clearPendingOps(new Error("coordinator socket closed"));
+      if (!opsReconnectTimer) {
+        opsReconnectTimer = setTimeout(() => {
+          opsReconnectTimer = null;
+          ensureOpsConnection();
+        }, 5000);
+      }
+    };
+    sock.on("error", reconnect);
+    sock.on("close", reconnect);
+  }
+
   function socketRequest(
     msg: object,
     signal?: AbortSignal,
   ): Promise<any> {
+    ensureOpsConnection();
     return new Promise((resolve, reject) => {
-      const sock = createConnection(sockPath);
+      let onAbort: (() => void) | undefined;
       const timeout = setTimeout(() => {
-        sock.destroy();
-        reject(new Error("coordinator timeout"));
-      }, 5000);
-      if (signal)
-        signal.addEventListener("abort", () => {
-          clearTimeout(timeout);
-          sock.destroy();
-          reject(new Error("aborted"));
-        });
-      sock.write(JSON.stringify(msg) + "\n");
-      let buf = "";
-      sock.on("data", (data: Buffer) => {
-        buf += data.toString();
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          clearTimeout(timeout);
-          sock.destroy();
-          try {
-            resolve(JSON.parse(buf.slice(0, nl)));
-          } catch (e) {
-            reject(e);
-          }
+        const idx = pendingOps.findIndex((p) => p.timeout === timeout);
+        if (idx !== -1) {
+          pendingOps.splice(idx, 1);
+          if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+          reject(new Error("coordinator timeout"));
         }
-      });
-      sock.on("error", (e: Error) => {
-        clearTimeout(timeout);
-        reject(e);
-      });
+      }, 5000);
+      if (signal) {
+        onAbort = () => {
+          const idx = pendingOps.findIndex((p) => p.timeout === timeout);
+          if (idx !== -1) {
+            pendingOps.splice(idx, 1);
+            clearTimeout(timeout);
+            reject(new Error("aborted"));
+          }
+        };
+        signal.addEventListener("abort", onAbort);
+      }
+      pendingOps.push({ resolve, reject, timeout, signal, onAbort });
+      const sock = opsConnection;
+      if (!sock || sock.destroyed) {
+        clearPendingOps(new Error("coordinator socket not connected"));
+        return;
+      }
+      sock.write(JSON.stringify(msg) + "\n");
     });
   }
 
@@ -111,11 +205,19 @@ function setupAgent(
   }
 
   // ── Inbox delivery (shared by poll timer and socket notify) ─
-  let notifyConnection: ReturnType<typeof createConnection> | null = null;
-  let notifyReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // Round 44: the ops connection (ensureOpsConnection) carries both ops and
+  // notify pushes. The poll interval below is the delivery safety net.
 
   function deliverInbox(source: string = "unknown"): void {
-    if (!sessionCtx) return;
+    // Phase 0 item #6: stale sessionCtx guard — re-acquire if needed
+    if (!sessionCtx) {
+      // Try to re-acquire via pi if available (session lifecycle may have replaced ctx)
+      try {
+        const ctx = (pi as any).getActiveContext?.();
+        if (ctx) sessionCtx = ctx;
+      } catch { /* re-acquire not supported */ }
+      if (!sessionCtx) return;
+    }
     try {
       const ip = P.inboxPath(process.cwd(), sessionId, agentName);
       if (!fs.existsSync(ip)) return;
@@ -124,7 +226,13 @@ function setupAgent(
         all = JSON.parse(fs.readFileSync(ip, "utf-8"));
       } catch {
         // FP-010: corrupt/empty inbox (partial write from raw writeFileSync)
-        console.warn(`teammode: deliverInbox skipping corrupt inbox file: ${ip}`);
+        logError(process.cwd(), sessionId, {
+          code: "INBOX_CORRUPT",
+          message: `Skipping corrupt inbox file: ${ip}`,
+          recovery: RecoveryHint.Correct,
+          context: "deliverInbox",
+          agent: agentName,
+        });
         return;
       }
       const unread = all.filter((m: any) => !m.read);
@@ -135,54 +243,27 @@ function setupAgent(
       try {
         writeFileAtomic(ip, JSON.stringify(all, null, 2));
       } catch (err) {
-        console.error("teammode: deliverInbox write failed, reverting mark-read:", err);
+        logError(process.cwd(), sessionId, {
+          code: "INBOX_WRITE_FAILED",
+          message: `deliverInbox write failed, reverting mark-read: ${String(err)}`,
+          recovery: RecoveryHint.Retry,
+          context: "deliverInbox",
+          agent: agentName,
+        });
         for (const m of unread) m.read = false;
         return;
       }
-      const summary = unread.map((m: any) => `[${m.from}]: ${m.text.slice(0, 200)}`).join("\n");
+      const summary = unread.map((m: any) => `[${m.from}]: ${m.text}`).join("\n");
       pi.sendUserMessage(`📬 ${unread.length} new team message(s) [${source}]:\n${summary}\n\nRead the whiteboard and respond.`, { deliverAs: "followUp" });
     } catch (err) {
-      console.error("teammode: deliverInbox failed:", err);
+      logError(process.cwd(), sessionId, {
+        code: "INBOX_DELIVER_FAILED",
+        message: `deliverInbox failed: ${String(err)}`,
+        recovery: RecoveryHint.Retry,
+        context: "deliverInbox",
+        agent: agentName,
+      });
     }
-  }
-
-  function connectNotifySocket(): void {
-    if (notifyConnection && !notifyConnection.destroyed) return;
-    const sock = createConnection(sockPath);
-    notifyConnection = sock;
-    let buf = "";
-    sock.on("connect", () => {
-      sock.write(JSON.stringify({ op: "subscribe", agent: agentName }) + "\n");
-    });
-    sock.on("data", (data: Buffer) => {
-      buf += data.toString();
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (!line.trim()) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg.op === "notify") {
-            deliverInbox("⚡socket");
-          }
-        } catch (err) {
-          console.warn("teammode: unparseable socket data:", data.slice(0, 100));
-        }
-      }
-    });
-    sock.on("error", () => {
-      notifyConnection = null;
-      if (!notifyReconnectTimer) {
-        notifyReconnectTimer = setTimeout(() => { notifyReconnectTimer = null; connectNotifySocket(); }, 5000);
-      }
-    });
-    sock.on("close", () => {
-      notifyConnection = null;
-      if (!notifyReconnectTimer) {
-        notifyReconnectTimer = setTimeout(() => { notifyReconnectTimer = null; connectNotifySocket(); }, 5000);
-      }
-    });
   }
 
   // ── Agent tools ──────────────────────────────────────
@@ -196,11 +277,20 @@ function setupAgent(
       text: Type.String({ description: "Message" }),
     }),
     async execute(_id, params) {
+      // Guidance 499: the empty payload is a meaningless action (or a
+      // nudge-satisfying backdoor) — reject it visibly.
+      if (!params.text || !params.text.trim()) {
+        return {
+          content: [{ type: "text", text: "text is required and must be a non-empty string" }],
+          details: {},
+          isError: true,
+        };
+      }
       const ip = P.inboxPath(process.cwd(), sessionId, params.to);
       const dir = path.dirname(ip);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       let msgs: any[] = [];
-      if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
+      if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* new inbox, start fresh */ } }
       msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
       writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
       // Notify target agent via socket push (fire-and-forget)
@@ -231,7 +321,7 @@ function setupAgent(
       const ip = P.inboxPath(process.cwd(), sessionId, agentName);
       if (!fs.existsSync(ip)) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
       let msgs: any[] = [];
-      try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {}
+      try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* empty inbox, start fresh */ }
       const unread = msgs.filter((m: any) => !m.read);
       if (params.mark_read !== false) {
         for (const m of msgs) m.read = true;
@@ -239,7 +329,7 @@ function setupAgent(
       }
       if (msgs.length === 0) return { content: [{ type: "text", text: "Inbox empty." }], details: {} };
       const text = msgs.map((m: any, i: number) =>
-        `${i + 1}. [${m.read ? "✓" : "●"}] ${m.from}: ${m.text.slice(0, 300)}`
+        `${i + 1}. [${m.read ? "✓" : "●"}] ${m.from}: ${m.text}`
       ).join("\n\n");
       return { content: [{ type: "text", text: `📬 ${msgs.length} msg, ${unread.length} unread:\n\n${text}` }], details: {} };
     },
@@ -252,6 +342,14 @@ function setupAgent(
     promptSnippet: "broadcast_message(text: string) — Send a message to all other teammates.",
     parameters: Type.Object({ text: Type.String({ description: "Message" }) }),
     async execute(_id, params) {
+      // Guidance 499: the empty broadcast is meaningless — reject it visibly.
+      if (!params.text || !params.text.trim()) {
+        return {
+          content: [{ type: "text", text: "text is required and must be a non-empty string" }],
+          details: {},
+          isError: true,
+        };
+      }
       const cfgPath = P.configPath(process.cwd(), sessionId);
       if (!fs.existsSync(cfgPath)) return { content: [{ type: "text", text: "Config not found." }], details: {} };
       const config = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
@@ -261,9 +359,10 @@ function setupAgent(
         const ip = P.inboxPath(process.cwd(), sessionId, agent.name);
         if (!fs.existsSync(path.dirname(ip))) fs.mkdirSync(path.dirname(ip), { recursive: true });
         let msgs: any[] = [];
-        if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch {} }
+        if (fs.existsSync(ip)) { try { msgs = JSON.parse(fs.readFileSync(ip, "utf-8")); } catch { /* new inbox */ } }
         msgs.push({ from: agentName, text: params.text, timestamp: new Date().toISOString(), read: false });
         writeFileAtomic(ip, JSON.stringify(msgs, null, 2));
+        sent++;
       }
       return { content: [{ type: "text", text: `Broadcast to ${sent} teammate(s).` }], details: {} };
     },
@@ -409,6 +508,41 @@ function setupAgent(
   });
 
   pi.registerTool({
+    name: "team_ack_final_call",
+    label: "Ack Final Call",
+    description:
+      "Acknowledge the FINAL_CALL for the current round. Reply 'ok' to confirm consensus, or 'needs_discussion' to dissent (voids the round and reopens discussion). Consensus claims only when ALL agents ack ok.",
+    promptSnippet: "team_ack_final_call(ack: 'ok'|'needs_discussion', comment?: string) — Reply to the FINAL_CALL (REQUIRED).",
+    parameters: Type.Object({
+      ack: Type.Union([
+        Type.Literal("ok"),
+        Type.Literal("needs_discussion"),
+      ]),
+      comment: Type.Optional(Type.String({ description: "Optional comment" })),
+    }),
+    async execute(_id, params, signal) {
+      try {
+        await socketRequest({
+          op: "final_call_ack",
+          agent: agentName,
+          ack: params.ack,
+          comment: params.comment || "",
+        }, signal);
+        return {
+          content: [{ type: "text", text: `FINAL_CALL acknowledged: ${params.ack}` }],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [{ type: "text", text: `Ack failed: ${e.message}. Retry.` }],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
     name: "team_silent",
     label: "Team Silent",
     description: "Signal that you have no further contributions. Only available in waiting states (converged, summarizing, executing, complete). Blocked in active and verifying states.",
@@ -418,7 +552,7 @@ function setupAgent(
       const cfg = readConfig();
       if (cfg && (cfg.state === "active" || cfg.state === "verifying")) {
         return {
-          content: [{ type: "text", text: `team_silent is not available during "${cfg.state}" state. Use team_vote to cast your vote${cfg.state === "verifying" ? ", or team_summary_write to verify the summary" : ""}.` }],
+          content: [{ type: "text", text: `team_silent is not available during "${cfg.state}" state. Use team_vote to cast your vote${cfg.state === "verifying" ? ", or team_summary_verify to verify the summary" : ""}.` }],
           details: {},
           isError: true,
         };
@@ -431,14 +565,14 @@ function setupAgent(
   });
 
   pi.registerTool({
-    name: "team_summary_write",
-    label: "Summary Write",
+    name: "team_summary_verify",
+    label: "Summary Verify",
     description:
-      "Verify a consensus summary during the verification phase. " +
+      "Append your verification verdict to a consensus summary during the verification phase. " +
       "Use action 'approved' if the summary is accurate and complete, " +
       "or 'revision_needed' if changes are required. Include an optional " +
       "comment explaining your reasoning.",
-    promptSnippet: "team_summary_write(action: 'approved'|'revision_needed', comment?: string) — Verify a consensus summary.",
+    promptSnippet: "team_summary_verify(action: 'approved'|'revision_needed', comment?: string) — Record your verdict on the consensus summary.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("approved"),
@@ -474,6 +608,55 @@ function setupAgent(
               text: `Verification failed: ${e.message}. Retry.`,
             },
           ],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "team_summary_write",
+    label: "Summary Write",
+    description:
+      "Write or update the consensus summary file (summary-{round}.md) in the session directory. " +
+      "Use this to write the summary after consensus, or to revise it after revision_needed verdicts.",
+    promptSnippet: "team_summary_write(path: string, content: string) — Write the consensus summary file under the session directory.",
+    parameters: Type.Object({
+      path: Type.String({
+        description: "Relative path under the session directory (e.g. 'summary-1.md' or 'topics/007-analysis.md')",
+      }),
+      content: Type.String({ description: "Full markdown content of the summary" }),
+    }),
+    async execute(_id: string, params: any) {
+      // Guidance 499: the empty summary is meaningless — reject it visibly.
+      if (!params.content || !params.content.trim()) {
+        return {
+          content: [{ type: "text", text: "content is required and must be a non-empty string" }],
+          details: {},
+          isError: true,
+        };
+      }
+      // Path restriction: must resolve under the session directory (Gap 2 fix).
+      const sessionDir = whiteboardDir;
+      const resolved = path.resolve(sessionDir, params.path || "");
+      if (!resolved.startsWith(sessionDir + path.sep) && resolved !== sessionDir) {
+        return {
+          content: [{ type: "text", text: `Write failed: path must be under the session directory.` }],
+          details: {},
+          isError: true,
+        };
+      }
+      try {
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        writeFileAtomic(resolved, params.content);
+        return {
+          content: [{ type: "text", text: `Summary written to ${params.path}` }],
+          details: {},
+        };
+      } catch (e: any) {
+        return {
+          content: [{ type: "text", text: `Write failed: ${e.message}` }],
           details: {},
           isError: true,
         };
@@ -640,17 +823,11 @@ function setupAgent(
     if (event.toolName === "write" || event.toolName === "edit") {
       // Session path: block — use team tools instead
       if (isSessionPath(targetPath)) {
-        // Allow raw write/edit on summary files only for Alpha when NOT in verifying state (I2)
-        // During verifying, agents must use team_summary_write tool.
-        // Covers: initial write (converged/summarizing), revisions after REVISION_NEEDED (active).
-        const basename = path.basename(targetPath);
-        if (/^summary(-\d+)?\.md$/.test(basename)) {
-          const config = readConfig();
-          if (config && config.agents?.[0]?.name === agentName && config.state !== "verifying") return;
-        }
+        // Round 96 fix: removed the I2 carve-out (raw write on summary for Alpha).
+        // Agents now have team_summary_write for summaries.
         return {
           block: true,
-          reason: `Use team_whiteboard_write (whiteboard.md) or team_topic_write (topics/) instead of ${event.toolName}. These ensure serialized, race-free writes.`,
+          reason: `Use team_whiteboard_write (whiteboard.md), team_topic_write (topics/), team_summary_write (summary-N.md), or team_summary_verify (verdicts) instead of ${event.toolName}. These ensure serialized, race-free writes.`,
         };
       }
       // Project path: only implementer can write
@@ -659,12 +836,12 @@ function setupAgent(
         if (config?.state === "executing") {
           return {
             block: true,
-            reason: `Only ${config.designatedImplementer} can edit project files during execution. Use team_whiteboard_write or team_topic_write for discussion.`,
+            reason: `Only ${config.designatedImplementer} can edit project files during execution. Use team_whiteboard_write, team_topic_write, team_summary_write, or team_summary_verify for discussion.`,
           };
         } else {
           return {
             block: true,
-            reason: `Project file edits require consensus and \`/team execute <agent>\` authorization. Use team_whiteboard_write or team_topic_write for discussion.`,
+            reason: `Project file edits require consensus and \`/team execute <agent>\` authorization. Use team_whiteboard_write, team_topic_write, team_summary_write, or team_summary_verify for discussion.`,
           };
         }
       }
@@ -677,7 +854,7 @@ function setupAgent(
       if (isSessionPath(targetPath)) {
         return {
           block: true,
-          reason: "Do not use bash to write session files. Use team_whiteboard_write or team_topic_write.",
+          reason: "Do not use bash to write session files. Use team_whiteboard_write, team_topic_write, team_summary_write, or team_summary_verify.",
         };
       }
       // Project path: whitelist for non-implementers
@@ -695,7 +872,7 @@ function setupAgent(
   pi.on("session_start", (_event, ctx) => {
     sessionCtx = ctx;
     ctx.ui.setStatus("teammode", ctx.ui.theme.fg("accent", `[${agentName} · ${role}]`));
-    try { if ((ctx.ui as any).setTitle) (ctx.ui as any).setTitle(`${sessionId}: ${agentName}`); } catch {}
+    try { if ((ctx.ui as any).setTitle) (ctx.ui as any).setTitle(`${sessionId}: ${agentName}`); } catch { /* setTitle is optional */ }
 
     // Set steering/followup to "all" so stacked inbox messages deliver at once
     try {
@@ -706,18 +883,23 @@ function setupAgent(
       }
       settings.followUpMode = "all";
       settings.steeringMode = "all";
-      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-    } catch {}
+      writeFileAtomic(settingsPath, JSON.stringify(settings, null, 2));
+    } catch { /* best-effort settings */ }
 
-    // Persistent socket for push notifications (inbox delivery)
-    connectNotifySocket();
+    // Persistent socket for ops + push notifications (inbox delivery)
+    ensureOpsConnection();
+    // Poll safety net (Round 44): guarantees inbox delivery even if socket
+    // pushes are missed (e.g., agent connected after the push, socket died).
+    if (!inboxPollInterval) {
+      inboxPollInterval = setInterval(() => deliverInbox("poll"), 5000);
+    }
   });
 
   function buildNudgeMessage(state?: string): string {
     if (state === "verifying") {
-      return `⚙️ [NUDGE] You received team messages but haven't verified the summary using team_summary_write. Please use team_summary_write to approve (action: "approved") or request revisions (action: "revision_needed").`;
+      return `⚙️ [NUDGE] You received team messages but haven't verified the summary using team_summary_verify. Please use team_summary_verify to approve (action: "approved") or request revisions (action: "revision_needed").`;
     }
-    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_write). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. Cast your vote using team_vote (converged or needs_discussion).`;
+    return `⚙️ [NUDGE] You received team messages in the last round but didn't communicate back using team tools (write_inbox, team_whiteboard_write, team_topic_write, broadcast_message, team_vote, team_silent, team_summary_verify). TUI responses are invisible to the team. Please use a team tool to acknowledge or contribute. Cast your vote using team_vote (converged or needs_discussion).`;
   }
 
   let firstTurn = true;
@@ -746,7 +928,7 @@ function setupAgent(
   const TEAM_TOOL_NAMES = new Set([
     "write_inbox", "broadcast_message", "team_whiteboard_write",
     "team_topic_write", "team_vote", "team_silent",
-    "team_summary_write",
+    "team_summary_write", "team_summary_verify", "team_ack_final_call",
   ]);
 
   pi.on("agent_settled", async (_event, ctx) => {
@@ -772,11 +954,11 @@ function setupAgent(
       if (!Array.isArray(entries)) return false;
 
       // Per-state nudge tool configuration — no null defaults
-      // verifying: only team_summary_write counts
+      // verifying: only team_summary_verify counts (Round 96 rename)
       // active: any team tool EXCEPT team_silent
       // waiting states (converged/summarizing/executing/complete): any team tool
       const toolCfg = state === "verifying"
-        ? { require: new Set(["team_summary_write"]) }
+        ? { require: new Set(["team_summary_verify"]) }
         : state === "active"
         ? { exclude: new Set(["team_silent"]) }
         : { exclude: new Set<string>() };
@@ -796,7 +978,27 @@ function setupAgent(
       }
       if (triggerIndex === -1) return false; // No trigger found
 
-      // 2. Check entries AFTER the trigger for team-tool usage
+      // 2. Check entries AFTER the trigger for team-tool usage.
+      // A3 (guidance 443): a FAILED team-tool call does not satisfy the
+      // nudge — the empty-write backdoor's second half (a rejected empty
+      // write must not count as participation). The tool results carry the
+      // error state; the failed call IDs are collected and excluded.
+      const failedCalls = new Set<string>();
+      for (const entry of entries.slice(triggerIndex + 1)) {
+        if (entry.type !== "message") continue;
+        const msg = entry.message;
+        if (!msg) continue;
+        if (msg.role === "tool" || msg.role === "function") {
+          const rcontent = msg.content;
+          const rblocks = Array.isArray(rcontent) ? rcontent : [rcontent];
+          for (const b of rblocks) {
+            if (b && (b.isError || b.error)) {
+              const id = b.callId || b.toolCallId || b.id;
+              if (id) failedCalls.add(id);
+            }
+          }
+        }
+      }
       let hasAssistantAfter = false;
       for (let i = triggerIndex + 1; i < entries.length; i++) {
         const entry = entries[i];
@@ -804,7 +1006,7 @@ function setupAgent(
         const msg = entry.message;
         if (!msg || msg.role !== "assistant") continue;
         hasAssistantAfter = true;
-        if (entryHasTeamToolCall(msg, toolCfg)) {
+        if (entryHasTeamToolCall(msg, toolCfg, failedCalls)) {
           return false; // Agent used the required tool — resolved
         }
       }
@@ -815,6 +1017,7 @@ function setupAgent(
       // 4. Assistant message exists but no required tool → nudge
       return true;
     } catch {
+      // scanConversation is best-effort; errors mean no nudge needed
       return false;
     }
   }
@@ -832,14 +1035,25 @@ function setupAgent(
   }
 
   /** Check if an assistant message contains a team-tool usage that satisfies the nudge.
-   *  toolCfg.require: only these tools count. toolCfg.exclude: these tools do NOT count. */
-  function entryHasTeamToolCall(msg: any, toolCfg: { require?: Set<string>; exclude: Set<string> }): boolean {
+   *  toolCfg.require: only these tools count. toolCfg.exclude: these tools do NOT count.
+   *  A3 (guidance 443): a call whose result errored (failedCalls) does NOT count. */
+  function entryHasTeamToolCall(
+    msg: any,
+    toolCfg: { require?: Set<string>; exclude: Set<string> },
+    failedCalls: Set<string>,
+  ): boolean {
     const content = msg.content;
     if (!content) return false;
     const blocks = Array.isArray(content) ? content : [content];
     return blocks.some((b: any) => {
       // Match by tool name — block type strings vary across pi versions ("ToolCall", "tool_call", "tool_use", etc.)
       const toolName = b.toolName || b.name || b.tool || "";
+      // A failed call (the result errored — collected from the tool messages,
+      // or the inline error markers some versions attach to the call block)
+      // does not satisfy the nudge.
+      const id = b.callId || b.toolCallId || b.id || "";
+      if (failedCalls.has(id)) return false;
+      if (b && (b.isError || b.error)) return false;
       if (toolCfg.require) return toolCfg.require.has(toolName);
       return TEAM_TOOL_NAMES.has(toolName) && !toolCfg.exclude.has(toolName);
     });
@@ -847,11 +1061,12 @@ function setupAgent(
 
   pi.on("session_shutdown", () => {
     if (inboxPollInterval) { clearInterval(inboxPollInterval); inboxPollInterval = null; }
-    if (notifyReconnectTimer) { clearTimeout(notifyReconnectTimer); notifyReconnectTimer = null; }
-    if (notifyConnection && !notifyConnection.destroyed) {
-      try { notifyConnection.destroy(); } catch { /* ignore */ }
+    if (opsReconnectTimer) { clearTimeout(opsReconnectTimer); opsReconnectTimer = null; }
+    clearPendingOps(new Error("session shutdown"));
+    if (opsConnection && !opsConnection.destroyed) {
+      try { opsConnection.destroy(); } catch { /* already closed */ }
     }
-    notifyConnection = null;
+    opsConnection = null;
   });
 }
 
@@ -864,7 +1079,7 @@ function setupConductor(pi: ExtensionAPI): void {
     description: "Team mode: start, status, inject, execute, lock, stop, resume, list",
     handler: async (args, ctx) => {
       if (!args?.trim()) {
-        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> | list", "info");
+        ctx.ui.notify("Usage: /team start <N> \"<topic>\" | status | inject \"<msg>\" | execute <A> | lock | stop | resume <id> [-m \"msg\"] | list | rust on|off", "info");
         return;
       }
 
@@ -900,7 +1115,12 @@ function setupConductor(pi: ExtensionAPI): void {
             updateFooter(pi, ctx);
           } catch (err: any) {
             ctx.ui.notify(`Error starting team: ${err.message}`, "error");
-            console.error("TeamMode start error:", err);
+            logError(ctx.cwd, "?", {
+              code: "TEAM_START_FAILED",
+              message: `Error starting team: ${String(err)}`,
+              recovery: RecoveryHint.Escalate,
+              context: "/team start",
+            });
           }
           return;
         }
@@ -997,7 +1217,13 @@ function setupConductor(pi: ExtensionAPI): void {
           // Sort newest first (session IDs are base36 timestamps)
           sessions.sort((a, b) => b.id.localeCompare(a.id));
 
-          let sid = parts[1];
+          const flagIdx = parts.indexOf("-m");
+          const flagMessage =
+            flagIdx !== -1 ? parts.slice(flagIdx + 1).join(" ") : undefined;
+          // Round 168 (conductor 782/797): optional resume message.
+          // Scripted path: /team resume <sid> -m "msg" → immediate, non-interactive.
+          // If -m is the first argument, there is no session ID on the line.
+          let sid = parts[1] === "-m" ? undefined : parts[1];
           if (!sid) {
             // Show selector if no session ID given
             sid = await ctx.ui.select(
@@ -1008,8 +1234,41 @@ function setupConductor(pi: ExtensionAPI): void {
             sid = sid.split(/\s+/)[0]; // extract just the session ID
           }
 
+          // Round 168 (conductor 797): the two-step gate. After confirming
+          // the session, PAUSE — do NOT start the resume yet. The input
+          // line stays: Enter again (empty) = resume WITHOUT a message;
+          // type + Enter = resume WITH the message. The scripted -m path
+          // skips this gate entirely (non-interactive).
+          // Round 169 fix: await ctx.ui.custom directly — `done` is the result
+          // resolver (pi's documented pattern). The previous wrapper promise
+          // never resolved (its `resolve` was never called; `done` only
+          // resolved the discarded inner promise), so the handler hung forever
+          // and blocked the main input loop.
+          let message = flagMessage;
+          if (flagMessage === undefined) {
+            message = await ctx.ui.custom<string | undefined>(
+              (_tui: any, theme: any, _kb: any, done: any) => {
+                const c = new Container();
+                c.addChild(new Text(theme.fg("accent", theme.bold(" Resume " + sid + " ")), 1, 0));
+                c.addChild(new Text(theme.fg("dim", "Optional message on resume — Enter to skip"), 1, 0));
+                c.addChild(new Text("", 1, 0));
+                const input = new Input();
+                c.addChild(input);
+                input.onSubmit = (value: string) => { done(value.trim()); };
+                input.onEscape = () => { done(undefined); };
+                input.focused = true;
+                return {
+                  render: (w: number) => c.render(w),
+                  invalidate: () => c.invalidate(),
+                  handleInput: (data: string) => input.handleInput(data),
+                };
+              },
+            );
+            if (message === undefined) { ctx.ui.notify("Resume cancelled.", "info"); return; }
+          }
+
           const { resumeSession } = await import("./team-manager.ts");
-          const result = await resumeSession(sid, ctx);
+          const result = await resumeSession(sid, ctx, { message });
           if (!result) { ctx.ui.notify(`Cannot resume ${sid}.`, "error"); return; }
           const { session, port } = result;
           ctx.ui.notify(`Resumed! ${session.agents.length} agents. 🌐 Dashboard: http://0.0.0.0:${port}`, "info");
@@ -1062,7 +1321,7 @@ function setupConductor(pi: ExtensionAPI): void {
           if (sessions.length === 0) { ctx.ui.notify("No active team.", "error"); return; }
           const session = sessions[0];
           // Reconcile: match setDesignatedImplementer() — allow active, verifying, and complete
-          if (session.state !== "active" && session.state !== "verifying" && session.state !== "complete") {
+          if (session.state !== "active" && session.state !== "verifying" && session.state !== "complete" && session.state !== "waiting_for_user") {
             ctx.ui.notify(`Cannot execute in state "${session.state}". Need active, verifying, or complete.`, "error");
             return;
           }
@@ -1087,8 +1346,82 @@ function setupConductor(pi: ExtensionAPI): void {
           return;
         }
 
+        case "rust": {
+          // Rust-as-default (round 2, contract 6). Capability (a
+          // discoverable binary) is the DEFAULT — no activation ceremony.
+          // Explicit markers are overrides: `on` writes the force-on PIN
+          // (.rust-active) + deletes the off marker; `off` writes the
+          // emergency escape (.rust-off) + deletes the pin. Exactly one
+          // explicit marker exists at any time. Bare reports the REASON.
+          const on = parts[1]?.toLowerCase();
+          const sessionsDir = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions");
+          const markerPath = path.join(sessionsDir, ".rust-active");
+          const offPath = path.join(sessionsDir, ".rust-off");
+          if (on === "on") {
+            fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+            fs.writeFileSync(markerPath, "1", "utf-8");
+            try { fs.unlinkSync(offPath); } catch { /* already gone */ }
+            ctx.ui.notify(
+              "Rust core: force-on PIN set. Rust is already the default when the binary is present — the pin is for edge cases only (exotic binary locations, pinning intent).",
+              "info",
+            );
+            return;
+          }
+          if (on === "off") {
+            fs.mkdirSync(path.dirname(offPath), { recursive: true });
+            fs.writeFileSync(offPath, "1", "utf-8");
+            try { fs.unlinkSync(markerPath); } catch { /* already gone */ }
+            ctx.ui.notify(
+              "Rust core: OFF (emergency escape). Next session start uses TS; /team rust on restores the default.",
+              "info",
+            );
+            return;
+          }
+          // Bare /team rust — report the REASON, never a bare flag
+          // (round 2: the report must reflect reality — the default drives
+          // the state, and the conductor sees it).
+          if (fs.existsSync(offPath)) {
+            ctx.ui.notify(
+              "Rust core: OFF (escape marker .rust-off). Next session start uses TS.",
+              "info",
+            );
+            return;
+          }
+          if (fs.existsSync(markerPath)) {
+            ctx.ui.notify(
+              "Rust core: ON (force-on pin .rust-active). The default is already Rust when the binary is present.",
+              "info",
+            );
+            return;
+          }
+          // No explicit markers — the default decides. Report whether the
+          // binary is ACTUALLY discoverable (the same tiers the extension
+          // uses) — the report reflects reality, never a bare flag.
+          let binaryFound = false;
+          try {
+            if (fs.existsSync(path.join(ctx.cwd, "pi-teammode-core", "target", "release", "pi-teammode-core"))) binaryFound = true;
+            else if (fs.existsSync(path.join(ctx.cwd, "pi-teammode-core", "target", "debug", "pi-teammode-core"))) binaryFound = true;
+            else {
+              const which = spawnSync("which", ["pi-teammode-core"]).stdout?.toString().trim();
+              if (which) binaryFound = true;
+            }
+          } catch { /* discovery failed — reported as TS-only below */ }
+          if (binaryFound) {
+            ctx.ui.notify(
+              "Rust core: ON by default (binary found). No marker needed — Rust is primary when the binary is discoverable. Usage: /team rust on|off",
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Rust core: TS-only (no binary found, no marker). Install via: nix build / cargo build --release / nix develop, or set PI_TEAMMODE_CORE_PATH. Usage: /team rust on|off",
+              "info",
+            );
+          }
+          return;
+        }
+
         default:
-          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock", "error");
+          ctx.ui.notify("Unknown subcommand. Use: start, status, inject, stop, resume, list, execute, lock, rust", "error");
       }
     },
   });
@@ -1144,10 +1477,10 @@ function updateFooter(pi: ExtensionAPI, ctx: ExtensionContext): void {
           // Stale session — mark as stopped so we don't check again
           try {
             config.state = "stopped";
-            fs.writeFileSync(cfg, JSON.stringify(config, null, 2));
-          } catch { /* best effort */ }
+            writeFileAtomic(cfg, JSON.stringify(config, null, 2));
+          } catch { /* best effort: stale marker */ }
         }
-      } catch {}
+      } catch { /* skip corrupt config in footer */ }
     }
   }
   ctx.ui.setStatus("teammode", undefined);

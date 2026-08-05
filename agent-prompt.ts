@@ -58,9 +58,13 @@ session files; use the team-specific tools instead.
 - **team_topic_write(path, content, replyTo?)**: Write a topic file under topics/
   Use \`replyTo\` to specify the parent topic file name (e.g., "001-analysis.md").
   The Links section is generated automatically — do NOT include it in content.
-- **team_summary_write(action, comment?)**: Verify a consensus summary during the \`verifying\` phase.
+- **team_summary_write(path, content)**: Write or revise the consensus summary file
+  (e.g., \`summary-1.md\`) under the session directory. Use after consensus to write
+  the summary, or after \`revision_needed\` to update it.
+- **team_summary_verify(action, comment?)**: Record your verdict on the consensus summary during the \`verifying\` phase.
   \`action\` must be \`"approved"\` (summary is accurate) or \`"revision_needed"\` (changes required).
   Include optional \`comment\` explaining your reasoning.
+- **team_ack_final_call(ack, comment?)**: When a FINAL_CALL arrives, reply is REQUIRED. Use \`ack: "ok"\` to confirm consensus, or \`ack: "needs_discussion"\` to dissent (voids the round). Consensus claims only when ALL agents ack ok.
 
 Additionally: **NEVER use \`bash\` to write to session files.** Both built-in
 \`write\`/\`edit\` and \`bash\` are blocked for session paths. If you need to write
