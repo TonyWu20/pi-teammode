@@ -1347,26 +1347,76 @@ function setupConductor(pi: ExtensionAPI): void {
         }
 
         case "rust": {
-          // Env-free Rust activation (Rounds 39-41). Marker file at
-          // {cwd}/.pi/team-sessions/.rust-active. One-way adoption per
-          // conductor ("once Rust, forever") — affects next start/resume.
+          // Rust-as-default (round 2, contract 6). Capability (a
+          // discoverable binary) is the DEFAULT — no activation ceremony.
+          // Explicit markers are overrides: `on` writes the force-on PIN
+          // (.rust-active) + deletes the off marker; `off` writes the
+          // emergency escape (.rust-off) + deletes the pin. Exactly one
+          // explicit marker exists at any time. Bare reports the REASON.
           const on = parts[1]?.toLowerCase();
-          const markerPath = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions", ".rust-active");
+          const sessionsDir = path.join(ctx.cwd, CONFIG_DIR_NAME, "team-sessions");
+          const markerPath = path.join(sessionsDir, ".rust-active");
+          const offPath = path.join(sessionsDir, ".rust-off");
           if (on === "on") {
             fs.mkdirSync(path.dirname(markerPath), { recursive: true });
             fs.writeFileSync(markerPath, "1", "utf-8");
-            ctx.ui.notify("Rust core: ON. Will activate on next session start/resume.", "info");
+            try { fs.unlinkSync(offPath); } catch { /* already gone */ }
+            ctx.ui.notify(
+              "Rust core: force-on PIN set. Rust is already the default when the binary is present — the pin is for edge cases only (exotic binary locations, pinning intent).",
+              "info",
+            );
             return;
           }
           if (on === "off") {
-            // Emergency escape hatch only (delete marker + next start uses TS)
+            fs.mkdirSync(path.dirname(offPath), { recursive: true });
+            fs.writeFileSync(offPath, "1", "utf-8");
             try { fs.unlinkSync(markerPath); } catch { /* already gone */ }
-            ctx.ui.notify("Rust core: OFF. Next session start/resume uses TS.", "info");
+            ctx.ui.notify(
+              "Rust core: OFF (emergency escape). Next session start uses TS; /team rust on restores the default.",
+              "info",
+            );
             return;
           }
-          // Bare /team rust — report current state
-          const state = fs.existsSync(markerPath) ? "ON" : "OFF";
-          ctx.ui.notify(`Rust core: ${state}. Usage: /team rust on|off`, "info");
+          // Bare /team rust — report the REASON, never a bare flag
+          // (round 2: the report must reflect reality — the default drives
+          // the state, and the conductor sees it).
+          if (fs.existsSync(offPath)) {
+            ctx.ui.notify(
+              "Rust core: OFF (escape marker .rust-off). Next session start uses TS.",
+              "info",
+            );
+            return;
+          }
+          if (fs.existsSync(markerPath)) {
+            ctx.ui.notify(
+              "Rust core: ON (force-on pin .rust-active). The default is already Rust when the binary is present.",
+              "info",
+            );
+            return;
+          }
+          // No explicit markers — the default decides. Report whether the
+          // binary is ACTUALLY discoverable (the same tiers the extension
+          // uses) — the report reflects reality, never a bare flag.
+          let binaryFound = false;
+          try {
+            if (fs.existsSync(path.join(ctx.cwd, "pi-teammode-core", "target", "release", "pi-teammode-core"))) binaryFound = true;
+            else if (fs.existsSync(path.join(ctx.cwd, "pi-teammode-core", "target", "debug", "pi-teammode-core"))) binaryFound = true;
+            else {
+              const which = spawnSync("which", ["pi-teammode-core"]).stdout?.toString().trim();
+              if (which) binaryFound = true;
+            }
+          } catch { /* discovery failed — reported as TS-only below */ }
+          if (binaryFound) {
+            ctx.ui.notify(
+              "Rust core: ON by default (binary found). No marker needed — Rust is primary when the binary is discoverable. Usage: /team rust on|off",
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Rust core: TS-only (no binary found, no marker). Install via: nix build / cargo build --release / nix develop, or set PI_TEAMMODE_CORE_PATH. Usage: /team rust on|off",
+              "info",
+            );
+          }
           return;
         }
 

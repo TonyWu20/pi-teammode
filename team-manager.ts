@@ -248,6 +248,23 @@ function classifyAgents(count: number): AgentConfig[] {
   return agents;
 }
 
+/**
+ * Rust-as-default derivation (round 2, contract 6) — the creation-site
+ * formula: `offMarker ? false : onMarker ? true : binaryPresent`.
+ * - Explicit markers are deliberate human acts: `.rust-off` is the
+ *   emergency escape hatch (off); `.rust-active` is the force-on pin (on).
+ * - Capability (a discoverable binary) is the DEFAULT — Rust is primary
+ *   when the binary exists, with zero `/team rust on` ceremony (the
+ *   conductor's guidance 032).
+ * Evaluated at session CREATION only and persisted to config.json; resume
+ * honors config + markers, never binary presence (one-way adoption).
+ */
+function deriveRustActive(cwd: string): boolean {
+  if (fs.existsSync(P.rustOffPath(cwd))) return false;
+  if (fs.existsSync(P.rustMarkerPath(cwd))) return true;
+  return findRustBinaryCandidates().length > 0;
+}
+
 export async function createTeam(
   ctx: ExtensionContext,
   topic: string,
@@ -258,8 +275,10 @@ export async function createTeam(
 
   P.ensureDirs(ctx.cwd, id);
 
-  // Write session config
-  const rustActive = fs.existsSync(P.rustMarkerPath(ctx.cwd));
+  // Write session config. Rust-as-default (round 2, contract 6): the
+  // creation-site formula — explicit markers override, capability (a
+  // discoverable binary) is the default. NO `/team rust on` ceremony.
+  const rustActive = deriveRustActive(ctx.cwd);
   const config = {
     id,
     topic,
@@ -1835,10 +1854,14 @@ export async function resumeSession(
   const wbContent = readFileRaw(P.whiteboardPath(ctx.cwd, sessionId));
 
   // Env-free rust config (Rounds 39-41): marker file is authoritative at
-  // resume too. Presence of {cwd}/.pi/team-sessions/.rust-active = Rust primary.
-  // One-way adoption per conductor ("once Rust, forever") — read fresh at
-  // every start/resume, no live flip.
-  const markerRust = fs.existsSync(P.rustMarkerPath(ctx.cwd));
+  // resume too. Round 2 (contract 6): resume honors config + explicit
+  // markers, NEVER binary presence — the engine decision was made at
+  // creation and persisted; markers are deliberate human acts (the /team
+  // rust escape and pin); a cargo-clean / nix-collect-garbage cannot flip
+  // the engine at resume (one-way adoption).
+  const offMarker = fs.existsSync(P.rustOffPath(ctx.cwd));
+  const onMarker = fs.existsSync(P.rustMarkerPath(ctx.cwd));
+  const markerRust = offMarker ? false : onMarker ? true : config.rustActive === true;
   if (markerRust !== (config.rustActive === true)) {
     config.rustActive = markerRust;
     writeFileAtomic(configPath_, JSON.stringify(config, null, 2));
@@ -2079,44 +2102,89 @@ function socketPath(session: TeamSession): string {
   return path.join(session.whiteboardDir, "write.sock");
 }
 
-/** Locate the Rust core binary (Phase 3 rewiring). */
-function findRustBinary(): string | null {
-  const candidates = [
+/** The typed handshake's wire protocol version (contract 4): the boot
+ * probe requires ok === true && protocol_version === this, rejecting
+ * non-JSON bytes, error objects, and stale binaries (the stale store
+ * binary answers get_state with ok:true but lacks the field). Bump ONLY
+ * on wire-protocol changes — mirrored by protocol.rs's const. */
+const PROTOCOL_VERSION = 1;
+
+/** Locate the Rust core binary CANDIDATES, in tier order (contract 5).
+ * 1. PI_TEAMMODE_CORE_PATH (explicit override / test hook)
+ * 2. in-repo target/release + target/debug (dev-only — cwd-relative,
+ *    documented as such: cwd is the USER's project root for pi-package
+ *    consumers)
+ * 3. `which pi-teammode-core` (nix profile install / cargo install /
+ *    nix develop PATH)
+ * The bundled tier (bin/pi-teammode-core-{platform}, extension-relative
+ * via import.meta.dirname) is deferred — documented, not implemented.
+ * Returns ALL existing candidates, deduped — a stale high-tier binary
+ * must NOT shadow a healthy lower tier: each is probed in order (Beta's
+ * candidate-loop catch, round 2). */
+function findRustBinaryCandidates(): string[] {
+  const candidates: string[] = [];
+  const envPath = process.env.PI_TEAMMODE_CORE_PATH;
+  if (envPath) candidates.push(envPath);
+  candidates.push(
     // In-repo release build (dev)
     path.join(process.cwd(), "pi-teammode-core", "target", "release", "pi-teammode-core"),
-    // Prebuilt binary alongside the extension
+    // In-repo debug build (dev fallback)
     path.join(process.cwd(), "pi-teammode-core", "target", "debug", "pi-teammode-core"),
-  ];
+  );
+  try {
+    const which = spawnSync("which", ["pi-teammode-core"]).stdout?.toString().trim();
+    if (which) candidates.push(which);
+  } catch {
+    /* `which` unavailable or not installed — the tier is skipped */
+  }
+  const seen = new Set<string>();
+  const existing: string[] = [];
   for (const c of candidates) {
+    if (!c || seen.has(c)) continue;
+    seen.add(c);
     try {
-      if (fs.existsSync(c)) return c;
+      if (fs.existsSync(c)) existing.push(c);
     } catch {
-      /* skip */
+      /* skip unreadable candidate */
     }
   }
-  return null;
+  return existing;
 }
 
 /**
  * Phase 3 rewiring: spawn the Rust core as primary socket owner.
  *
- * Flow (converged Rounds 33-36, all 3 agents):
- * 1. Spawn Rust binary → it binds write.sock (all 7 ops, full parity)
- * 2. Health check: wait for socket file + get_state probe
- * 3. On Rust exit: logError, unlink stale socket, TS rebinds (fallback)
- * 4. No runtime double-swap — once TS takes over, stay TS for the session
+ * Flow (converged Rounds 33-36 + round-2 candidate-loop catch):
+ * 1. Collect the candidate binaries (tier order — env, in-repo, which)
+ * 2. Spawn + boot-probe EACH in order; the first passing the typed
+ *    handshake (ok && protocol_version) wins
+ * 3. All candidates failed → under rust-primary a visible HARD STOP
+ *    (guidance 286); otherwise the TS fallback
+ * 4. On Rust exit (post-boot): logError, unlink stale socket, TS rebinds
+ *    (fallback) — never a silent takeover under rust-primary
+ * 5. No runtime double-swap — once TS takes over, stay TS for the session
  *
- * Returns true if Rust is now the primary; false if fallback to TS.
+ * Returns true if a Rust binary is being started; false if TS must serve
+ * immediately (no binary at all).
  */
 function startRustCore(session: TeamSession, startTSServer: () => void): boolean {
-  const binary = findRustBinary();
-  if (!binary) {
+  const candidates = findRustBinaryCandidates();
+  if (candidates.length === 0) {
+    // Fix B (contract 5): the binary-missing path is LOUD — a conductor
+    // notify, not just errors.jsonl. Expected absence = graceful + LOUD
+    // (doctrine (i)); the TS fallback still runs.
     logError(process.cwd(), session.id, {
       code: "RUST_BINARY_MISSING",
-      message: "Rust core binary not found — falling back to TS socket server",
+      message: "Rust core binary not found — running TS fallback",
       recovery: RecoveryHint.Retry,
       context: "startRustCore",
     });
+    if (conductorCtx) {
+      conductorCtx.ui.notify(
+        "Rust core not found — running TS fallback. Install via: nix build / cargo build --release / nix develop",
+        "warn",
+      );
+    }
     return false;
   }
 
@@ -2149,160 +2217,204 @@ function startRustCore(session: TeamSession, startTSServer: () => void): boolean
   // MARK (the machine's only durable boot state — the two-state boot reads
   // it). The stale `--resume` CLI flag was DELETED from the binary (the
   // mark-based boot IS the resume); passing it made clap reject the spawn
-  // (code=2) and the machine never booted in production. The caller
-  // updates to the new contract.
+  // (code=2) and the machine never booted in production.
   const args = [
     "--whiteboard-dir",
     session.whiteboardDir,
     "--socket-path",
     sockPath,
   ];
-  const child = spawn(binary, args, {
-    stdio: "ignore",
-  });
-  // Write PID file AFTER successful spawn (child.pid is set)
-  try {
-    fs.writeFileSync(pidPath, String(child.pid ?? ""));
-  } catch {
-    /* best-effort */
-  }
-  (session as any).rustCore = child;
-  (session as any).rustPidPath = pidPath;
 
-  // Startup probe: wait for socket file (bounded), then get_state probe.
-  // Distinguishes "Rust slow" from "Rust broken" — if the socket never
-  // appears, TS binds BEFORE any agent connects.
-  const probeDeadline = Date.now() + 3000;
-  // Guidance 286: under rust-primary the TS fallback DIES — a boot failure
-  // is a HARD STOP with a conductor-visible notify, never a silent takeover.
-  const rustBootFailed = (why: string): void => {
-    logError(process.cwd(), session.id, {
-      code: "RUST_BOOT_FAILED",
-      message: `${why} — the machine is NOT running (no TS fallback under rust-primary)`, // prettier-ignore
-      recovery: RecoveryHint.Retry,
-      context: "startRustCore",
-    });
-    if (conductorCtx) {
-      conductorCtx.ui.notify(
-        `⚠️ Rust core failed to start for ${session.id}: ${why}. The session's Rust path is visibly down — fix the spawn, then resume.`,
-        "error",
-      );
-    }
-  };
-  const probe = (): void => {
-    if (child.exitCode !== null) {
-      // Rust died before binding — under rust-primary: visible, never a
-      // silent TS fallback (the fallback made the dead machine invisible).
+  // The candidate chain (Beta's catch): spawn + probe each in order; the
+  // first passing the typed handshake wins; the hard-stop/fallback
+  // decision is made ONLY after ALL candidates fail.
+  const tryCandidate = (index: number): void => {
+    if (index >= candidates.length) {
+      // All candidates failed — expected presence, broken machine.
       if ((session as any).rustActive === true) {
-        rustBootFailed("Rust core exited before binding the socket");
-        return;
+        rustBootFailed(
+          session,
+          `Rust core failed to boot from all ${candidates.length} candidate binaries`,
+        );
+      } else {
+        logError(process.cwd(), session.id, {
+          code: "RUST_STARTUP_FAILED",
+          message: "Rust core failed to boot from all candidates — falling back to TS",
+          recovery: RecoveryHint.Retry,
+          context: "startRustCore",
+        });
+        startTSServer();
       }
-      logError(process.cwd(), session.id, {
-        code: "RUST_STARTUP_FAILED",
-        message: "Rust core exited before binding socket — falling back to TS",
-        recovery: RecoveryHint.Retry,
-        context: "startRustCore",
-      });
-      startTSServer();
       return;
     }
-    if (fs.existsSync(sockPath)) {
-      // Socket exists — probe get_state to confirm healthy
-      const probeConn = createConnection(sockPath);
-      let probed = false;
-      probeConn.on("connect", () => {
-        probeConn.write(JSON.stringify({ op: "get_state" }) + "\n");
-      });
-      probeConn.on("data", (d: Buffer) => {
-        if (!probed) {
+    const binary = candidates[index];
+    const child = spawn(binary, args, {
+      stdio: "ignore",
+    });
+    // Write PID file AFTER successful spawn (child.pid is set)
+    try {
+      fs.writeFileSync(pidPath, String(child.pid ?? ""));
+    } catch {
+      /* best-effort */
+    }
+    (session as any).rustCore = child;
+    (session as any).rustPidPath = pidPath;
+
+    let booted = false;
+    const probeDeadline = Date.now() + 3000;
+    // This candidate failed the boot — kill it (if alive) and try the next.
+    const failCandidate = (why: string): void => {
+      if (booted) return;
+      if (child.exitCode === null) {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+      }
+      tryCandidate(index + 1);
+    };
+
+    const probe = (): void => {
+      if (booted) return;
+      if (child.exitCode !== null) {
+        // Died before binding — this candidate fails; try the next.
+        failCandidate(`exited before binding (code=${child.exitCode})`);
+        return;
+      }
+      if (fs.existsSync(sockPath)) {
+        // Socket exists — probe get_state to confirm health + the typed
+        // handshake (ok && protocol_version).
+        const probeConn = createConnection(sockPath);
+        let probed = false;
+        probeConn.on("connect", () => {
+          probeConn.write(JSON.stringify({ op: "get_state" }) + "\n");
+        });
+        probeConn.on("data", (d: Buffer) => {
+          if (probed) return;
           probed = true;
           probeConn.destroy();
-          // Round 44: route operational message to the TUI via notify
-          // (conductor 253) instead of dumping to stderr.
-          if (conductorCtx) {
-            conductorCtx.ui.notify(
-              `⚡ Rust core primary on ${sockPath}`,
-              "info",
-            );
+          // Contract 4: parse the JSON; require ok === true AND an exact
+          // protocol_version match. Reject non-JSON bytes, error objects,
+          // and stale binaries (the stale store binary answers ok:true but
+          // lacks the version field — only this check catches it).
+          let payload: any = null;
+          try {
+            payload = JSON.parse(d.toString().trim());
+          } catch {
+            /* junk — rejected below */
           }
-        }
-      });
-      probeConn.on("error", () => {
-        if (!probed) {
+          const handshakeOk =
+            payload && payload.ok === true && payload.protocol_version === PROTOCOL_VERSION;
+          if (!handshakeOk) {
+            logError(process.cwd(), session.id, {
+              code: "RUST_PROBE_REJECTED",
+              message: `Rust candidate ${binary} failed the typed handshake (protocol_version)`,
+              recovery: RecoveryHint.Retry,
+              context: "startRustCore",
+            });
+            failCandidate("typed handshake failed");
+            return;
+          }
+          booted = true;
+          if (conductorCtx) {
+            conductorCtx.ui.notify(`⚡ Rust core primary on ${sockPath}`, "info");
+          }
+        });
+        probeConn.on("error", () => {
+          if (probed || booted) return;
           probeConn.destroy();
           if (Date.now() < probeDeadline) {
             setTimeout(probe, 100);
           } else {
-            startTSServer();
+            // Fix A (contract 4): the probe-error deadline branch is no
+            // longer an unguarded silent TS takeover — it fails THIS
+            // candidate and the chain tries the next.
+            failCandidate("probe connection error at deadline");
           }
-        }
-      });
-      return;
-    }
-    if (Date.now() < probeDeadline) {
-      setTimeout(probe, 100);
-    } else {
-      // Socket never appeared — Rust is broken, not slow
-      if ((session as any).rustActive === true) {
-        child.kill();
-        rustBootFailed("Rust core socket did not appear within 3s");
+        });
         return;
       }
+      if (Date.now() < probeDeadline) {
+        setTimeout(probe, 100);
+      } else {
+        failCandidate("socket did not appear within 3s");
+      }
+    };
+
+    // Mid-run death detector: after a successful boot, an exit is VISIBLE
+    // (notify), never a silent "TS takes over" — the fallback dies under
+    // rust-primary (guidance 286). Pre-boot exits are handled by the probe
+    // chain (failCandidate), never here.
+    child.on("exit", (code, signal) => {
+      (session as any).rustCore = undefined;
+      // Bug 2 fix: clean up PID file on exit
+      try {
+        fs.unlinkSync(pidPath);
+      } catch {
+        /* already gone */
+      }
+      if (child.killed) {
+        // Intentional kill (chain fail / startup timeout) — the chain is
+        // already handling the next candidate.
+        return;
+      }
+      if (!booted) return; // the probe chain handles pre-boot exits
       logError(process.cwd(), session.id, {
-        code: "RUST_STARTUP_TIMEOUT",
-        message: "Rust core socket did not appear within 3s — falling back to TS",
+        code: "RUST_CORE_EXITED",
+        message: `Rust core exited (code=${code ?? "?"}, signal=${signal ?? "none"})`,
         recovery: RecoveryHint.Retry,
         context: "startRustCore",
       });
-      child.kill();
-      startTSServer();
-    }
+      // Guidance 286: under rust-primary a mid-run exit is VISIBLE (notify),
+      // never a silent "TS takes over" — the fallback dies.
+      if ((session as any).rustActive === true) {
+        if (conductorCtx) {
+          conductorCtx.ui.notify(
+            `⚠️ Rust core exited mid-run for ${session.id} (code=${code ?? "?"}) — the machine is down.`,
+            "error",
+          );
+        }
+        return;
+      }
+      // No double-swap: only take over if TS isn't already serving
+      if (!(session as any).writeServer) {
+        try {
+          fs.unlinkSync(sockPath);
+        } catch {
+          /* stale socket may already be gone */
+        }
+        startTSServer();
+      }
+    });
+
+    setTimeout(probe, 50);
   };
 
-  // Fallback trigger: child.on('exit') is the death detector. On exit,
-  // unlink the stale socket and let TS rebind within the agent 5s window.
-  child.on("exit", (code, signal) => {
-    (session as any).rustCore = undefined;
-    // Bug 2 fix: clean up PID file on exit
-    try {
-      fs.unlinkSync(pidPath);
-    } catch {
-      /* already gone */
-    }
-    if (child.killed) {
-      // Intentional kill during startup timeout — TS already handling
-      return;
-    }
-    logError(process.cwd(), session.id, {
-      code: "RUST_CORE_EXITED",
-      message: `Rust core exited (code=${code ?? "?"}, signal=${signal ?? "none"})`, // prettier-ignore
-      recovery: RecoveryHint.Retry,
-      context: "startRustCore",
-    });
-    // Guidance 286: under rust-primary a mid-run exit is VISIBLE (notify),
-    // never a silent "TS takes over" — the fallback dies.
-    if ((session as any).rustActive === true) {
-      if (conductorCtx) {
-        conductorCtx.ui.notify(
-          `⚠️ Rust core exited mid-run for ${session.id} (code=${code ?? "?"}) — the machine is down.`,
-          "error",
-        );
-      }
-      return;
-    }
-    // No double-swap: only take over if TS isn't already serving
-    if (!(session as any).writeServer) {
-      try {
-        fs.unlinkSync(sockPath);
-      } catch {
-        /* stale socket may already be gone */
-      }
-      startTSServer();
-    }
-  });
-
-  setTimeout(probe, 50);
+  tryCandidate(0);
   return true;
+}
+
+/**
+ * Guidance 286: the rust-primary boot-failure handler — a HARD STOP with a
+ * conductor-visible notify, never a silent TS takeover. Used by the
+ * candidate chain when ALL candidates fail (expected presence, broken
+ * machine). Missing-binary (expected absence) is Fix B's graceful+loud
+ * path — NOT this handler.
+ */
+function rustBootFailed(session: TeamSession, why: string): void {
+  logError(process.cwd(), session.id, {
+    code: "RUST_BOOT_FAILED",
+    message: `${why} — the machine is NOT running (no TS fallback under rust-primary)`, // prettier-ignore
+    recovery: RecoveryHint.Retry,
+    context: "startRustCore",
+  });
+  if (conductorCtx) {
+    conductorCtx.ui.notify(
+      `⚠️ Rust core failed to start for ${session.id}: ${why}. The session's Rust path is visibly down — fix the spawn, then resume.`,
+      "error",
+    );
+  }
 }
 
 function startWriteServer(session: TeamSession): void {

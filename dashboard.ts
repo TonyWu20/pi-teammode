@@ -26,6 +26,12 @@ const DEFAULT_PORT = 3456;
 // warn ONCE per unmatched link per session, forever.
 const unmatchedWarnsBySession = new Map<string, Set<string>>();
 
+// Round 2 (contract 8): the orphan warning's warn-once-per-session dedup —
+// the same pattern as unmatchedWarnsBySession. Without it, every dashboard
+// rebuild re-warns the same orphan topics (the literal "I am flooded" —
+// the 018 class).
+const orphanWarnsBySession = new Map<string, Set<string>>();
+
 // ── Helpers ─────────────────────────────────────────────────
 
 function readConsensusFile(session: TeamSession): any {
@@ -413,7 +419,7 @@ function buildDashboardData(session: TeamSession): any {
   }
 
   // Compute topic depths via BFS from root topics
-  computeDepths(topics);
+  computeDepths(topics, session.id);
 
   // Read summary
   let summary = "";
@@ -455,7 +461,7 @@ function buildDashboardData(session: TeamSession): any {
   };
 }
 
-function computeDepths(topics: TopicData[]): void {
+function computeDepths(topics: TopicData[], sessionId: string): void {
   // Build lookup
   const byFile = new Map<string, TopicData>();
   for (const t of topics) byFile.set(t.file, t);
@@ -491,9 +497,22 @@ function computeDepths(topics: TopicData[]): void {
   // Any remaining topics (cycles, etc.) get depth 0
   for (const t of topics) {
     if (!visited.has(t.file)) {
-      // P1-7: Warn about orphan topics not reached by BFS
+      // P1-7 + round-2 contract 8: warn about orphan topics not reached
+      // by BFS — with the SAME warn-once-per-session dedup as
+      // normalizeRepliesTo (the unmatchedWarnsBySession pattern). Without
+      // it, every dashboard rebuild re-warns the same orphans — the
+      // literal "I am flooded" (the 018 class).
       if (t.repliesTo) {
-        console.warn(`teammode: orphan topic ${t.file} — repliesTo "${t.repliesTo}" not found in thread tree`);
+        let orphanWarns = orphanWarnsBySession.get(sessionId);
+        if (!orphanWarns) {
+          orphanWarns = new Set<string>();
+          orphanWarnsBySession.set(sessionId, orphanWarns);
+        }
+        const key = `${t.file}->${t.repliesTo}`;
+        if (!orphanWarns.has(key)) {
+          orphanWarns.add(key);
+          console.warn(`teammode: orphan topic ${t.file} — repliesTo "${t.repliesTo}" not found in thread tree`);
+        }
       }
       t.depth = 0;
     }
