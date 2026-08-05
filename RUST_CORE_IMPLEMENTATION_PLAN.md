@@ -1,9 +1,9 @@
 # pi-teammode Rust Core: Consolidated Implementation Plan
 
-**Session**: team-ms6lo4gc (original) + team-ms70j4g4 (Phase 1 implementation) + team-ms76sc2j (Phase 1.5 security) + team-ms7fouqk (Phase 2 design, 21+4 rounds + Phase 2.5 full parity) | **Agents**: Alpha, Beta, Gamma
-**Evidence**: 14 failure patterns (FP-004 extended, FP-014 new), 7 validated live, 1 session deadlock (FP-012), 5 Phase 0 regressions, Gate 1 passed (155 µs)
-**Phase 1 Status**: ✅ **IMPLEMENTED** — 1,401 lines Rust, 33 tests, shadow mode validated, 1 Phase 0 regression found and fixed
-**Phase 1.5 Status**: ✅ **IMPLEMENTED** — 6 security fixes (A1/A3/A4/A5/A8 + FP-004), 4 adversarial tests, FP-004 fully resolved
+**Status as of 2026-08-04**: ✅ **MIGRATION COMPLETE** — the actor machine is the sole consensus engine in production. Rust is primary by DEFAULT (capability-based: the binary is discoverable → Rust); TS is the Pi-glue layer (dashboard, tmux, tool registration, prompts, nudge).
+**Sessions**: team-ms6lo4gc (original) + team-ms70j4g4 (Phase 1) + team-ms76sc2j (Phase 1.5 security) + team-ms7fouqk (Phase 2/2.5 design + parity) + team-msco7rue (actor machine v8.3, production wiring, live validation, landing set 3da3ef9) + team-msedver6 (this session: plan update, Rust-as-default, distribution, link-gate) | **Agents**: Alpha, Beta, Gamma
+**Evidence**: 14 failure patterns (FP-004 extended, FP-014 new), 7 validated live, 1 session deadlock (FP-012), 5 Phase 0 regressions, Gate 1 passed (155 µs), 73 tests green (6 integration files + unit), 16+ live production rounds observed (team-msco7rue), machine live in team-msedver6
+**Historical phase statuses**: Phase 0 ✅ applied · Phase 1 ✅ implemented (1,401 lines, 33 tests, shadow-validated) · Phase 1.5 ✅ implemented (6 security fixes, 4 adversarial tests) · Phase 2 ✅ COMPLETE (actor machine) · Phase 2.5 ✅ COMPLETE (11-op parity) · Phase 3 ✅ LANDED (production wiring)
 
 ---
 
@@ -31,6 +31,8 @@ Three rounds of adversarial review produced ~30 topic files and 3 summaries. Thi
 | FP-012 | Our own session deadlocked — the verifying→converged FSM transition we were analyzing blocked our round 2 progression |
 | 4 conductor reports | Cascading failures, SSE regression, ephemeral error logs, stale ctx stack trace |
 | **Phase 1 implementation (team-ms70j4g4)** | **22 rounds of adversarial review. Shadow mode validated against live session. 1 Phase 0 regression found: `prev !== state` shortcut in `setTeamState` bypassed validation for same-state transitions, producing duplicate `execution_begin`/`execution_end` events. Fixed (commit 63514f9). Schema gaps found: `execution_begin`, `execution_end`, `final_call` events not in Rust ConsensusEvent enum. Tolerated with explicit variants + `#[serde(other)]` catch-all.** |
+| **Actor machine + production (team-msco7rue)** | **The actor model (v8.3, 430e778) — the machine is the code: 6 state functions, channel-only observation, mark-based boot. Full production wiring (1eb1f10): rust-primary forwarding, the mark derivation, the fallback's death under rust-primary. Landing set 3da3ef9 (machine-side A2, 499 empty-payload tools, 502 informative rejections, 512 verify dedup). 16+ observed live rounds as the SOLE consensus engine.** |
+| **Default + distribution (team-msedver6)** | **Rust-as-default ratified (capability-based, no activation ceremony); the flake distribution contract (checks gate, tiers, candidate probe loop, protocol_version handshake); the link-gate 2a-2f (strip-always primary, cycle check, agent-visible warnings, FP-004 code-span parity); the orphan warn-once dedup. Two conductor incidents (013 placeholder link, 018 orphan flood) root-caused and gated upstream.** |
 
 ---
 
@@ -125,6 +127,18 @@ TypeScript **cannot** encode state-dependent method availability at compile time
 | Developer intent | Convention + code review | Compiler-enforced |
 
 **The enforcement gap doesn't weaken our case for Phase 0 — it strengthens our case for Phase 1.** Phase 0 makes error handling better (convention). Phase 1 makes it guaranteed (compiler-enforced). This is the fundamental justification for the dual-language architecture.
+
+### 4e. The Actor Model Is the Final Architecture
+
+The type-state library design (per-state impl blocks + marker traits + `PhantomData`) was superseded in team-msco7rue by the **actor runtime shape** (v8.3, 430e778) that makes the type-state REAL:
+
+- **One machine thread owns a concrete `TypedSession<S>` as a LOCAL** — the per-state functions ARE the machine (`run_active`, `run_awaiting_ack`, `run_converged`, `run_verifying`, `run_waiting_for_user`, `run_complete`).
+- **A transition is a typed return** into the target state's function — the call graph IS the transition table. No stored-state enum, no dispatch match, no generic transition builder.
+- **The machine observes the world ONLY through its channel** (`MachineOp`) — no polling, no timers, no locks on the machine side.
+- **The mark is the only durable machine state** (mark.jsonl — boot read); the tracing audit is a best-effort projection, never a dependency.
+- **Semantic newtypes** (AgentName, StateName, ActorName, Trigger, Round, Timestamp) prevent String confusion; clap provides `--version` and the typed CLI.
+
+Why the actor shape won: the compile-time guarantees (invalid ops rejected per state) became real only when the state IS the executing function's type. The intermediate design's history (the decoration rejection, the 3 fatal dispatch bugs) is documented in the phase narrative below.
 
 ---
 
@@ -423,7 +437,9 @@ const rustActive = fs.existsSync(rustMarkerPath(ctx.cwd));
 
 **Links**: Detailed research in session topics 032-alpha-phase1-research.md, 030-beta-phase1-research.md, 030-gamma-phase1-detailed-research.md
 
-### Phase 2 — Rust FSM + Transition Validation (In Progress, ~600 lines Rust + ~25 lines TS)
+### Phase 2 — Rust FSM + Transition Validation — ✅ COMPLETE (absorbed into the actor machine, 430e778)
+
+**Status**: The typed FSM work is DONE — in the actor shape (section 4e). The intermediate "real type-state" design below (per-state impl blocks + marker traits, shadow cross-validation, state.jsonl) is the DESIGN HISTORY that the actor runtime shape superseded; the type-state guarantees became real only when the state became the executing function's type. Kept as history, not as the current design.
 
 **Gates**: Phase 1 stable through 2+ real sessions ✅ (team-ms70j4g4, 22 rounds); Phase 1.5 fixes applied ✅ (team-ms76sc2j, 6 security fixes, 4 adversarial tests); FP-004 fully resolved ✅.
 
@@ -594,7 +610,9 @@ state.jsonl (StateTransition events — separate file, D1 revert)
 - **Adversarial history**: Gamma identified the gap (Round 2, topic 060). Beta refined with memoized reader + CLI flag (Round 3, topic 035). All three converged (Rounds 17-21).
 - **Trade-offs**: Two-file polling with seek memoization ≈ O(n) total, not per poll. Slight complexity increase for genuine validation.
 
-### Phase 2.5 — Full Op Parity (Rust Executes All 7 Ops) — IN PROGRESS (Round 32-33, team-ms7fouqk)
+### Phase 2.5 — Full Op Parity — ✅ COMPLETE (11 wire ops, all implemented)
+
+**Status**: All 11 wire ops execute in Rust (subscribe, notify, vote, final_call_ack, summary_verify, whiteboard_write, topic_write, get_state, user_responded, reopen, human_guidance) — the old UNKNOWN_OP table below is historical. The notify registry forwards; topic_write has the path guard + author injection + replyTo Links; whiteboard_write ports applySectionInsert; summary_verify is wired through the typed FSM. WIRE_TRUTH fixtures capture the extension's real bytes; battlefield tests prove the socket end-to-end. The `replyTo` vs `reply_to` serde rename landed.
 
 **Trigger**: Conductor's question — "Does Rust have full support for all TS operations? UNKNOWN_OP → TS fallback is not accepted." The Rust dispatch implemented only 4 of 7 ops; the conductor's standard is full operational parity.
 
@@ -627,13 +645,25 @@ state.jsonl (StateTransition events — separate file, D1 revert)
 - notify when target has no socket → match TS: ok regardless + log warning (no behavior change)
 - summary_verify FSM transition → fold in NOW, no deferral (block-append without transition leaves state stuck at "verifying")
 
-### Phase 3 — Full Rust Dispatch (2-3 days, Gated)
+### Phase 3 — Full Rust Dispatch — ✅ LANDED (renamed "Production Wiring", 1eb1f10)
+
+**Status**: The rewiring is complete — rust-primary forwarding (all core ops to the machine), the mark derivation + boot mark, the fallback's death under rust-primary (boot failures surface as hard stops), the lifecycle op emissions, the state push handling, the tool gating per state, the 383 mark-resync. The marker-based activation (Rounds 39-41) and the one-way adoption doctrine ("once Rust, forever") are in. The historical gate text below is kept for the record.
 
 **Gate**: Phase 2 stable through 2+ sessions, health check field-tested.
 
 Replace remaining TS socket handlers with Rust dispatch. All operations go through the Rust socket server.
 
 **Rationale**: Optimization and consistency. Phase 1-2 already cover the failure-prone components. Phase 3 moves the remaining stable code.
+
+### Phase 4 — Rust as Default + Distribution (team-msedver6, 2026-08-04)
+
+**Status**: The default flip and the flake distribution contract are decided and implemented (executor contract items 1-9):
+
+- **Rust-as-default (capability-based)**: `createTeam` derives `rustActive = offMarker ? false : onMarker ? true : binaryPresent` — the binary is discoverable → Rust primary, zero `/team rust on` ceremony (conductor guidance 032). `resume` honors `off ? false : on ? true : config.rustActive` — binary presence NEVER enters resume (a cargo-clean cannot flip a machine-owned session; one-way adoption). Markers are explicit overrides: `.rust-active` = force-on PIN, `.rust-off` = the emergency escape. Bare `/team rust` reports the REASON. The stale `.rust-active` instance was deleted in the flip migration (item 6).
+- **The typed boot probe (protocol_version)**: `get_state` carries `protocol_version: 1`; the extension requires `ok && protocol_version` — a stale binary (pre-handshake or skewed) is rejected. `#[command(version)]` gives the `--version` fast path. The candidate LOOP spawns + probes each tier in order (env → in-repo dev → `which`) — a stale high-tier binary cannot shadow a healthy lower tier; the hard-stop/fallback decision is made only after ALL candidates fail.
+- **Absence doctrine (i)**: expected absence = graceful + LOUD (a conductor notify + TS fallback — Fix B); expected presence (binary present but boot fails) = hard stop (guidance 286); the probe-error deadline path is guarded (Fix A). Hard-stop-on-absence deferred to the future bundled/CI era.
+- **The flake**: `checks.default` (`nix flake check` = cargo test + clippy + fmt) is the durable fix for the recurring cargoHash breakage; the devShell puts the built binary on PATH (`which` tier); `nix profile install .#pi-teammode-core` is the distribution channel. The cargoHash is marked STALE pending recompute (5→10 deps). `result/` is un-committed + gitignored.
+- **The link-gate (2a-2f)**: topic_write strips a hand-written `**Links**:` section ALWAYS (code-span aware — the machine owns the metadata); extraction strips code spans FIRST (FP-004 parity); the reply-cycle check rejects cycles; unresolved links return in the ok response; the `...` placeholder guard rejects; the dashboard orphan warning gains warn-once-per-session dedup (the literal flood dies). Acceptance: "the thread tree resolves, zero orphan warnings on rebuild — the graph is the oracle."
 
 ---
 
@@ -745,79 +775,74 @@ This is the fundamental justification for Phase 1. TypeScript makes good error h
 
 ## 10. Timeline
 
-| Phase | Duration | Prerequisites | Deliverable |
-|-------|----------|--------------|-------------|
-| **0** | 1 day (actual) | None | 11 items applied. Errors reach agents. No deadlocks. |
-| **Gate review** | 1 day | Phase 0 complete | Latency benchmark. FP recurrence count. Budget approval. |
-| **1** | 22 rounds (actual) | Gate 1 passed (155-258 µs) | `pi-teammode-core` binary. Consensus + socket server. TS fallback. |
-| **1.5** | 11 rounds (actual) | Phase 1 stable | 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 resolved. |
-| **2** | 3-5 days (est.) | Phase 1.5 complete | SessionState enum + StateTransition events + FSM gating + health check + shadow diff + 7 transition tests. |
-| **2.5** | in progress (Rounds 32-33) | Phase 2 live validated + replay tests | **Full op parity**: Rust executes all 7 ops (notify no-op fix, topic_write, whiteboard_write, summary_verify + typed FSM). ~240 lines + parity oracle tests. |
-| **3** | 2-3 days (est.) | Phase 2.5 stable, health check field-tested | Full Rust dispatch + TS rewiring (marker-only activation, one-way adoption). Rewiring implemented (Rounds 36-38): socket-swap + child.on('exit') fallback + PID guards. Env-free marker config pending (Round 41). |
+| Phase | Duration | Prerequisites | Deliverable | Status |
+|-------|----------|--------------|-------------|--------|
+| **0** | 1 day (actual) | None | 11 items applied. Errors reach agents. No deadlocks. | ✅ |
+| **Gate review** | 1 day | Phase 0 complete | Latency benchmark. FP recurrence count. Budget approval. | ✅ |
+| **1** | 22 rounds (actual) | Gate 1 passed (155-258 µs) | `pi-teammode-core` binary. Consensus + socket server. TS fallback. | ✅ |
+| **1.5** | 11 rounds (actual) | Phase 1 stable | 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 resolved. | ✅ |
+| **2** | 3-5 days (est.) | Phase 1.5 complete | The typed FSM — landed in the ACTOR shape (430e778): 6 state functions, channel-only, mark-based boot. | ✅ |
+| **2.5** | rounds 32-33 | Phase 2 live validated | Full op parity — all 11 wire ops in Rust. WIRE_TRUTH + battlefield tests. | ✅ |
+| **3** | 2-3 days (est.) | Phase 2.5 stable | Production wiring (1eb1f10): rust-primary forwarding, mark activation, one-way adoption, fallback death. | ✅ |
+| **4** | 2026-08-04 | Phases 1-3 landed | Rust-as-default (capability-based) + flake distribution (checks gate, tiers, candidate probe loop, protocol_version) + link-gate 2a-2f. Executor contract items 1-9. | ✅ (gate GREEN 2026-08-05: cargo test/clippy/fmt, release rebuild, cargoHash recomputed, `nix flake check` all checks passed) |
 
 **Phase 1 Gate 1**: ✅ PASSED — latency 15-25× below 5ms threshold.
 **Phase 1.5 Status**: ✅ COMPLETE — team-ms76sc2j, 6 fixes, 4 tests, FP-004 resolved.
-**Phase 2 Gate**: ✅ CLEARED — all blockers resolved. Ready for FSM implementation.
+**Phase 2 Gate**: ✅ CLEARED.
 
 ### Future Work (Not Phased)
 
 - **`/team spawn <role>` command**: Agent-side `[[PROPOSE: SPAWN]]` mechanism exists but conductor has no CLI command. Feature gap — low priority.
 - **FP-014**: `write_inbox("conductor", ...)` is a no-op. Agent→conductor channel non-functional. Whiteboard `status` section is current workaround.
+- **Bundled binary tier (npm/CI)**: the `bin/pi-teammode-core-{platform}` tier is deferred — it requires CI (4-platform matrix) + extension-relative discovery (`import.meta.dirname`, never cwd). Documented, not built.
+- **Hard-stop-on-absence**: deferred to the bundled era (absence = broken install then; today absence = graceful + loud).
 
 ---
 
 ## 12. Distribution Strategy + Nix Flake
 
-### Distribution Model (Hybrid, 4-Tier)
+### Distribution Model (Hybrid, Tiered) — reconciled 2026-08-04
 
-**Key principle**: The Rust binary (`pi-teammode-core`) is optional. TS falls back to inline handlers when unavailable. Zero-downtime, zero-risk deployment.
+**Key principle (reconciled with guidance 286)**: Rust is the DEFAULT engine — primary when the binary is discoverable, no activation ceremony (conductor guidance 032). The absence doctrine (i): **expected absence = graceful + LOUD** (a conductor notify + TS fallback — Fix B); **expected presence (binary present but boot fails) = hard stop** (guidance 286, no silent TS takeover); hard-stop-on-absence deferred to the future bundled era. The old "Rust is optional, TS fallback always works" framing is superseded: TS is the explicitly-documented legacy tier, not a silent default.
 
-| Tier | Method | When Used |
-|------|--------|-----------|
-| 1 | `PI_TEAMMODE_CORE_PATH` env var | Dev override for custom builds |
-| 2 | Nix store path (`result/bin/pi-teammode-core`) | Nix installation via flake |
-| 3 | Bundled `bin/pi-teammode-core-{platform}` | npm package, prebuilt binary |
-| 4 | `which pi-teammode-core` | Manual `cargo install`, PATH |
+| Tier | Method | Scope |
+|------|--------|-------|
+| 1 | `PI_TEAMMODE_CORE_PATH` env var | Explicit override / test hook — cwd-independent |
+| 2 | in-repo `target/release` + `target/debug` | **Dev-only** — cwd-relative (`process.cwd()` is the USER's project root for pi-package consumers) |
+| 3 | `which pi-teammode-core` | nix develop PATH / `nix profile install .#pi-teammode-core` / `cargo install` |
+| 4 | Bundled `bin/pi-teammode-core-{platform}` | **Deferred** — future npm/CI tier, extension-relative (`import.meta.dirname`, NEVER cwd) |
 
-**TS binary discovery** (in `index.ts`):
+`result/bin` was DROPPED (the committed `result` symlink was a stale/dangling trap — now un-committed + gitignored). The candidate LOOP (not a single binary): every existing candidate is spawn + probe-tested in tier order; the first passing the typed handshake (`ok === true && protocol_version === 1`) wins; the hard-stop/fallback decision is made only after ALL candidates fail (Beta's catch — a stale high-tier binary must not shadow a healthy lower tier).
+
+**TS binary discovery** (`team-manager.ts`):
 ```typescript
-function findRustBinary(): string | null {
-    if (process.env.PI_TEAMMODE_CORE_PATH) return process.env.PI_TEAMMODE_CORE_PATH;
-    const nixPath = `${process.cwd()}/result/bin/pi-teammode-core`;
-    if (fs.existsSync(nixPath)) return nixPath;
-    const platform = `${process.platform}-${process.arch}`;
-    const bundled = path.join(__dirname, "bin", `pi-teammode-core-${platform}`);
-    if (fs.existsSync(bundled)) return bundled;
-    try { return spawnSync("which", ["pi-teammode-core"]).stdout.trim(); } catch {}
-    return null; // Fall back to TS handlers
+function findRustBinaryCandidates(): string[] {
+  // Tier 1: env override
+  if (process.env.PI_TEAMMODE_CORE_PATH) candidates.push(process.env.PI_TEAMMODE_CORE_PATH);
+  // Tier 2: in-repo dev builds (cwd-relative, dev-only)
+  candidates.push(path.join(process.cwd(), "pi-teammode-core", "target", "release", "pi-teammode-core"));
+  candidates.push(path.join(process.cwd(), "pi-teammode-core", "target", "debug", "pi-teammode-core"));
+  // Tier 3: nix profile install / cargo install / nix develop PATH
+  try { const which = spawnSync("which", ["pi-teammode-core"]).stdout?.toString().trim(); if (which) candidates.push(which); } catch {}
+  // Dedup + keep only existing files; each is probed in order.
 }
 ```
 
-### Prebuilt Binaries
+### Prebuilt Binaries (DEFERRED)
 
-| Platform | Binary Name | Size (stripped) |
-|----------|------------|-----------------|
-| linux-x64 | `pi-teammode-core-linux-x64` | ~2-3 MB |
-| linux-arm64 | `pi-teammode-core-linux-arm64` | ~2-3 MB |
-| darwin-x64 | `pi-teammode-core-darwin-x64` | ~2-3 MB |
-| darwin-arm64 | `pi-teammode-core-darwin-arm64` | ~2-3 MB |
-
-CI builds all 4 platforms on release. Binaries committed to `bin/` directory. `package.json` `files` field includes `bin/`.
+The 4-platform matrix (linux-x64, linux-arm64, darwin-x64, darwin-arm64) is documented, NOT built. It requires CI + release infra and extension-relative discovery (`import.meta.dirname`). The flake covers the conductor's nix workflow today.
 
 ### Nix Flake with Fenix
 
 **Why fenix over `rustPlatform.buildRustPackage` alone**: Fenix pins specific Rust versions and components (stable, rust-analyzer, clippy) independently of nixpkgs. Reproducible across machines. DevShell provides exact toolchain.
 
-**`flake.nix`**:
+**`flake.nix`** (2026-08-04 — the actual file; the checks gate + devShell binary are the round-2 additions):
 ```nix
 {
   description = "pi-teammode — collaborative multi-agent discussion with Rust core";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    fenix = {
-      url = "github:nix-community/fenix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    fenix = { url = "github:nix-community/fenix"; inputs.nixpkgs.follows = "nixpkgs"; };
     flake-utils.url = "github:numtide/flake-utils";
   };
   outputs = { self, nixpkgs, fenix, flake-utils, ... }:
@@ -825,26 +850,29 @@ CI builds all 4 platforms on release. Binaries committed to `bin/` directory. `p
       pkgs = import nixpkgs { inherit system; };
       rust-toolchain = fenix.packages.${system}.fromToolchainFile {
         file = ./rust-toolchain.toml;
-        sha256 = "sha256-0000000000000000000000000000000000000000000=";
+        sha256 = "sha256-A1abGIbOtcBSdrUMhDGrER3pRM1hQP4fp9gh3Y4PKc8=";
       };
-      rustPlatform = pkgs.makeRustPlatform {
-        cargo = rust-toolchain;
-        rustc = rust-toolchain;
-      };
+      rustPlatform = pkgs.makeRustPlatform { cargo = rust-toolchain; rustc = rust-toolchain; };
     in {
       devShells.default = pkgs.mkShell {
-        buildInputs = [ rust-toolchain pkgs.nodejs_22 pkgs.tmux ];
+        buildInputs = [ rust-toolchain pkgs.nodejs self.packages.${system}.pi-teammode-core ];
         shellHook = ''
-          echo "pi-teammode dev: rustc $(rustc --version) | node $(node --version)"
+          echo "pi-teammode dev: rustc $(rustc --version) | node $(node --version) | core $(pi-teammode-core --version)"
         '';
       };
       packages.pi-teammode-core = rustPlatform.buildRustPackage {
-        pname = "pi-teammode-core";
-        version = "0.1.0";
-        src = ./pi-teammode-core;
-        cargoHash = ""; # populate after first build
+        pname = "pi-teammode-core"; version = "0.1.0"; src = ./pi-teammode-core;
+        cargoHash = "sha256-is1ZZ+..."; # STALE — recompute (5→10 deps)
         meta.platforms = pkgs.lib.platforms.unix;
       };
+      packages.default = self.packages.${system}.pi-teammode-core;
+      checks.default = pkgs.runCommand "pi-teammode-core-check" { nativeBuildInputs = [ rust-toolchain ]; } ''
+        cd ${./pi-teammode-core}
+        cargo test --locked --offline || cargo test
+        cargo clippy --all-targets -- -D warnings
+        cargo fmt --check
+        mkdir -p $out
+      '';
     });
 }
 ```
@@ -897,14 +925,20 @@ pi-teammode/
 └── RUST_CORE_IMPLEMENTATION_PLAN.md
 ```
 
-### Key Principle
+### Key Principle (reconciled, 2026-08-04)
 
-**Rust binary is optional.** TS fallback handles every operation identically when the binary isn't available. This means:
-- No hard dependency on Rust toolchain for users
-- Prebuilt binaries work for common platforms
-- Nix users get reproducible builds
-- Devs can override with `PI_TEAMMODE_CORE_PATH`
-- Everyone else: TS handles everything (Phase 0 guarantees apply)
+**Rust is the default engine.** The binary is discoverable → Rust primary (no activation ceremony). The distribution channels:
+- Nix users: `nix develop` (binary on PATH) or `nix profile install .#pi-teammode-core` → the `which` tier
+- Devs: in-repo `cargo build --release` → the target/release tier
+- Explicit override: `PI_TEAMMODE_CORE_PATH`
+- Edge cases: `/team rust on` (force-on PIN), `/team rust off` (emergency escape)
+- Everyone else without the binary: TS, loudly informed (doctrine (i) — expected absence = graceful + LOUD)
+
+The bundled npm/CI tier (prebuilt binaries for 4 platforms) is future work — documented, not built.
+
+### Current Binary Size
+
+The plan's historical "~374 KB (5-dep nix build)" predates clap/regex/tracing AND the actor machine. The current in-repo release build (Aug 4, 10 deps): **~3,088,288 bytes ≈ 2.9 MiB** (opt-level 2, strip, lto). Re-measure the stripped nix build after the flake rebuild.
 
 ---
 
@@ -913,10 +947,11 @@ pi-teammode/
 - **Phase 0 applied.** 11 items, ~235 lines TS. Error handling contract #1.
 - **Phase 1 complete.** ✅ Gate 1 passed (155-258 µs). ~1,401 lines Rust + ~95 lines TS. Consensus + socket. 33 tests. Shadow mode validated.
 - **Phase 1.5 complete.** ✅ 6 security fixes (A1/A3/A4/A5/A8 + FP-004). 4 adversarial tests. FP-004 fully resolved after 9-round adversarial review.
-- **Phase 2 in progress.** ✅ Gate cleared. Real type-state FSM (per-state impl blocks + marker traits, not cosmetic PhantomData). 37 arcs (36+1 waiting_for_user→executing). FINAL_CALL in consensus engine. Separate event streams (consensus.jsonl + state.jsonl) per D1 revert. Two-stage gate (observer now, enforcer after FINAL_CALL). Shadow cross-validation with memoized reader + --state-jsonl. Socket collision prevention. Anti-placebo audit passed. ~600 lines Rust + ~25 lines TS. Team-ms7fouqk, 21+4 rounds, 8 decisions + real type-state converged.
-- **Phase 2.5 in progress.** ✅ Conductor blessed Rust-core vision: all core ops through Rust; TS shrinks to Pi glue/dashboard/tmux. Full op parity (~240 lines): notify no-op fix, topic_write, whiteboard_write, summary_verify + typed FSM. Parity oracle tests. Phase 1 file-ownership decision superseded. 4 gaps + replyTo wire bug found by conductor's "is the socket battlefield-tested?" question.
-- **Phase 3 deferred.** Gated on Phase 2.5 stable + health check field-tested. Full Rust dispatch + TS rewiring. Rewiring design implemented (Rounds 33-38): socket-swap, child.on('exit') fallback, no-double-swap, PID guard, /proc self-protection. Env-free marker activation designed (Rounds 39-41): /team rust on|off, one-way adoption per conductor ("once Rust, forever"), no live-flip.
-- **Distribution**: Hybrid model — prebuilt binaries (4 platforms) + Nix flake with fenix + PATH fallback. Rust binary optional, TS fallback always works.
+- **Phase 2 complete.** ✅ The typed FSM landed in the ACTOR shape (430e778): 6 state functions, channel-only observation, mark-based boot, typed returns as transitions. The intermediate per-state-impl-block design is history (section 4e).
+- **Phase 2.5 complete.** ✅ All 11 wire ops execute in Rust. WIRE_TRUTH fixtures + battlefield tests. The replyTo wire bug fixed.
+- **Phase 3 landed.** ✅ Production wiring (1eb1f10): rust-primary forwarding, mark activation, one-way adoption ("once Rust, forever"), fallback death under rust-primary.
+- **Phase 4 (2026-08-04).** ✅ Rust-as-default (capability-based — no activation ceremony; markers = pin/escape; stale marker deleted) + flake distribution (checks.default gate, devShell binary on PATH, candidate probe loop, protocol_version typed handshake) + the link-gate 2a-2f (strip-always primary, cycle check, agent-visible warnings, FP-004 code-span parity) + the orphan warn-once dedup. Executor contract items 1-9 implemented; the verification gate passed 2026-08-05 (cargo test/clippy/fmt, release rebuild, cargoHash recomputed, `nix flake check` green).
+- **Distribution**: Rust is the default engine (capability-based); the flake is the source of truth (checks → cargoHash → devShell); `nix profile install` + `which` is the distribution channel; the bundled npm/CI tier is deferred. `result/` un-committed. Doctrine (i): expected absence = graceful + LOUD; expected presence (boot failure) = hard stop.
 - **14 FPs documented.** 4 preventions + 4 mitigations + 4 unchanged + 2 new (FP-004 extended, FP-014).
 - **25 attack vectors** identified and resolved across 11 rounds of adversarial review (team-ms76sc2j). 4 original Phase 2 components killed, 7 replaced.
 
