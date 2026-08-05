@@ -43,7 +43,7 @@ impl LifecycleTest {
         setup(&dir);
         let socket_path = dir.path().join("write.sock");
         let _ = std::fs::remove_file(&socket_path);
-        let child = Command::new("target/debug/pi-teammode-core")
+        let child = Command::new(env!("CARGO_BIN_EXE_pi-teammode-core"))
             .arg("--whiteboard-dir")
             .arg(dir.path())
             .arg("--socket-path")
@@ -837,7 +837,7 @@ fn corrupt_mark_fails_boot_visibly() {
     std::fs::write(dir.path().join("mark.jsonl"), "not json at all\n").unwrap();
     let socket_path = dir.path().join("write.sock");
 
-    let output = Command::new("target/debug/pi-teammode-core")
+    let output = Command::new(env!("CARGO_BIN_EXE_pi-teammode-core"))
         .arg("--whiteboard-dir")
         .arg(dir.path())
         .arg("--socket-path")
@@ -869,7 +869,7 @@ fn missing_mark_fails_boot_visibly() {
     )
     .unwrap();
     let socket_path = dir.path().join("write.sock");
-    let output = Command::new("target/debug/pi-teammode-core")
+    let output = Command::new(env!("CARGO_BIN_EXE_pi-teammode-core"))
         .arg("--whiteboard-dir")
         .arg(dir.path())
         .arg("--socket-path")

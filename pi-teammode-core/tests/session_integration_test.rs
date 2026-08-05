@@ -43,7 +43,7 @@ impl TestSession {
         .unwrap();
         let socket_path = dir.path().join("write.sock");
         let _ = std::fs::remove_file(&socket_path);
-        let child = Command::new("target/debug/pi-teammode-core")
+        let child = Command::new(env!("CARGO_BIN_EXE_pi-teammode-core"))
             .arg("--whiteboard-dir")
             .arg(dir.path())
             .arg("--socket-path")
