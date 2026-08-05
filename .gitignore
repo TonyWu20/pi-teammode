@@ -1,3 +1,9 @@
 node_modules/
 .pi/
 pi-teammode-core/target/
+
+# Nix build output — a machine-local store-path symlink, never a portable
+# artifact (round 2, contract 7: the committed result symlink was a
+# stale/dangling trap — `nix build` recreates it locally). Bare name:
+# the nix output is a SYMLINK, and `result/` (dir pattern) misses it.
+result
