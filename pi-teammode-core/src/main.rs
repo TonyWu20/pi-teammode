@@ -473,13 +473,17 @@ fn process_message(
             agent,
         } => handle_topic_write(state, &path, &content, reply_to.as_deref(), &agent),
         ClientMessage::GetState => {
-            // Liveness probe (verified: the extension discards the payload).
+            // Liveness probe + the typed handshake: the payload carries
+            // PROTOCOL_VERSION — the extension requires ok && an exact
+            // version match before declaring the binary primary (a stale
+            // pre-handshake binary lacks the field and is rejected).
             Some(ServerResponse {
                 ok: true,
                 code: None,
                 message: Some(format!("uptime={}ms", state.uptime_ms())),
                 recoverable: None,
                 suggestion: None,
+                protocol_version: Some(pi_teammode_core::protocol::PROTOCOL_VERSION),
             })
         }
     }
@@ -700,12 +704,17 @@ fn handle_topic_write(
         );
     }
 
+    // 2a (the PRIMARY gate): the machine owns the Links metadata — strip a
+    // hand-written `**Links**:` section ALWAYS (code-span aware). An
+    // agent-authored Links line dies here — the root-topic false reply
+    // edge (the 013/018 class) can never reach the disk. The replyTo
+    // branch below regenerates the section when given; a root topic ends
+    // with no Links line.
+    content = pi_teammode_core::links::strip_handwritten_links_section(&content);
+
     // replyTo Links generation.
     if let Some(reply) = reply_to {
         if !reply.trim().is_empty() {
-            if let Some(idx) = content.rfind("\n**Links**:") {
-                content.truncate(idx);
-            }
             let link_target = if reply.starts_with("topics/") {
                 reply.to_string()
             } else {
@@ -728,23 +737,54 @@ fn handle_topic_write(
                     None,
                 ));
             }
+            // 2c: the reply-cycle check — walk the target's reply chain
+            // (the DASHBOARD's edge derivation: first Links target, code-
+            // span stripped). If the chain reaches the file being written,
+            // the new edge creates a cycle — reject. A cycle is never a
+            // legitimate forward reference, so guidance 266's forward-ref
+            // case is untouched.
+            if reply_chain_reaches_self(state, &link_target, path) {
+                return Some(ServerResponse::error(
+                    ErrorCode::ReplyCycle,
+                    &format!(
+                        "replyTo \"{}\" creates a reply cycle with the topic being written.",
+                        link_target
+                    ),
+                    true,
+                    Some("Remove the replyTo or fix the parent's reply chain."),
+                ));
+            }
             content = format!("{}\n\n**Links**: [[{}]]", content.trim_end(), link_target);
         }
     }
 
-    // Write-time wikilink validation — AUDIT-ONLY (guidance 266, the band-aid
-    // fix): an unresolvable [[link]] is recorded in the audit and the write
-    // PROCEEDS. Forward references (a topic linking to a not-yet-written
-    // file) are legitimate — rejecting the write broke real sessions (the
-    // audit's own topics were rejected 7×). The dangling-link class belongs
-    // to the renderer, not the machine.
+    // 2e + 2d: the write-time link validation. The `...` placeholder class
+    // is REJECTED (a placeholder is never a legitimate file, never a
+    // forward reference — zero false positives). Unresolved links are
+    // returned in the ok response — the writer SEES the list and can
+    // correct (self-correcting), while the write proceeds (guidance 266:
+    // forward references stay legal).
+    let mut unresolved: Vec<String> = Vec::new();
     for target in pi_teammode_core::links::extract_wikilink_targets(&content) {
+        let raw = target.0.to_string_lossy().into_owned();
+        if raw.contains("...") {
+            return Some(ServerResponse::error(
+                ErrorCode::InvalidWikilink,
+                &format!(
+                    "wikilink target \"{}\" is a placeholder (`...`) — never a valid link.",
+                    raw
+                ),
+                false,
+                Some("Write the actual topic path."),
+            ));
+        }
         if target.resolve(&state.whiteboard_dir).is_none() {
             tracing::warn!(
                 target = "teammode",
-                link = %target.to_string_lossy(),
-                "unresolvable wikilink (audit-only; the write proceeds)",
+                link = %raw,
+                "unresolvable wikilink (the write proceeds; the writer is told)",
             );
+            unresolved.push(raw);
         }
     }
 
@@ -758,7 +798,62 @@ fn handle_topic_write(
     }
     // A1 (guidance 426): the write is a team event — the machine says so.
     notify_whiteboard_update(state, agent, path);
-    Some(ServerResponse::ok())
+    if unresolved.is_empty() {
+        Some(ServerResponse::ok())
+    } else {
+        // 2d: the writer sees the unresolved list in the ok response.
+        Some(ServerResponse {
+            ok: true,
+            code: None,
+            message: Some(format!(
+                "topic written; {} unresolved wikilink(s): {}",
+                unresolved.len(),
+                unresolved
+                    .iter()
+                    .map(|u| format!("[[{u}]]"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            recoverable: None,
+            suggestion: None,
+            protocol_version: None,
+        })
+    }
+}
+
+/// 2c: reply-cycle detection — walk the replyTo target's reply chain using
+/// the DASHBOARD's edge derivation (`first_links_target`: the first
+/// `**Links**:` line's first target, code-span stripped). If the chain
+/// reaches the file being written, the new replyTo edge creates a cycle.
+/// Bounded (128 hops — topics have one parent each); a missing file or a
+/// chain end stops the walk (a dangling parent is not a cycle).
+fn reply_chain_reaches_self(
+    state: &Arc<ServerState>,
+    link_target: &str,
+    writing_path: &str,
+) -> bool {
+    let writing_abs = state.whiteboard_dir.join(writing_path);
+    let mut current = state.whiteboard_dir.join(link_target);
+    for _ in 0..128 {
+        let text = match std::fs::read_to_string(&current) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let Some(parent) = pi_teammode_core::links::first_links_target(&text) else {
+            return false;
+        };
+        let parent_path = state.whiteboard_dir.join(&parent);
+        if parent_path == writing_abs {
+            return true;
+        }
+        if parent_path == current {
+            // An existing self-loop in the chain — not the new edge's
+            // cycle; stop (the write does not create one).
+            return false;
+        }
+        current = parent_path;
+    }
+    false
 }
 
 /// Convert epoch ms to ISO-8601 UTC (TS-compatible).
@@ -873,6 +968,7 @@ fn load_agents(whiteboard_dir: &std::path::Path) -> Result<Vec<AgentName>> {
 #[derive(Parser)]
 #[command(
     name = "pi-teammode-core",
+    version,
     about = "Rust consensus engine + socket server for pi-teammode"
 )]
 struct Args {

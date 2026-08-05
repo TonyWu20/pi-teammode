@@ -303,7 +303,20 @@ pub struct ServerResponse {
     pub recoverable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// The typed handshake (the extension's boot probe): the wire
+    /// protocol version. Carried ONLY by get_state; bumped ONLY on
+    /// wire-protocol changes. A stale binary (pre-handshake or skewed)
+    /// lacks the field — the probe rejects it (round 4, team-msedver6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
 }
+
+/// The wire protocol version. Bumped ONLY on wire-protocol changes (new
+/// ops, changed payloads, renamed fields). The extension's boot probe
+/// requires an exact match — the typed handshake that rejects stale or
+/// skewed binaries (the stale store binary answers get_state with ok:true
+/// but lacks this field, so it fails the version check).
+pub const PROTOCOL_VERSION: u32 = 1;
 
 impl ServerResponse {
     pub fn ok() -> Self {
@@ -313,6 +326,7 @@ impl ServerResponse {
             message: None,
             recoverable: None,
             suggestion: None,
+            protocol_version: None,
         }
     }
 
@@ -329,6 +343,7 @@ impl ServerResponse {
             message: Some(message.to_string()),
             recoverable: Some(recoverable),
             suggestion: suggestion.map(|s| s.to_string()),
+            protocol_version: None,
         }
     }
 }
@@ -438,6 +453,34 @@ pub enum ConsensusEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stale binary (pre-handshake) answers get_state with ok:true
+    /// but LACKS the protocol_version field — the extension's boot probe
+    /// rejects it (the typed handshake). The payload carries the version
+    /// const; the extension requires an exact match.
+    #[test]
+    fn get_state_protocol_version_shape() {
+        let resp = ServerResponse {
+            ok: true,
+            code: None,
+            message: Some("uptime=0ms".to_string()),
+            recoverable: None,
+            suggestion: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(
+            json.contains(&format!("\"protocol_version\":{}", PROTOCOL_VERSION)),
+            "get_state must carry the protocol_version field: {json}"
+        );
+        // The other constructors never carry it — a stale response shape
+        // is distinguishable from the handshake by the field's absence.
+        let ok = serde_json::to_string(&ServerResponse::ok()).unwrap();
+        assert!(
+            !ok.contains("protocol_version"),
+            "ok() must not carry protocol_version: {ok}"
+        );
+    }
 
     #[test]
     fn deserialize_vote_message() {

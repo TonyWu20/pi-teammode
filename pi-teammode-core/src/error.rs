@@ -28,6 +28,12 @@ pub enum ErrorCode {
     ReplyToMissing,
     ReplyToSelf,
     BrokenLink,
+    /// The replyTo edge would create a reply cycle (contract 2c — a cycle
+    /// is never a legitimate forward reference).
+    ReplyCycle,
+    /// The content carries a placeholder-class wikilink (contract 2e —
+    /// `...` targets are never valid).
+    InvalidWikilink,
 }
 
 impl ErrorCode {
@@ -56,6 +62,8 @@ impl ErrorCode {
             ErrorCode::PathTraversal => "PATH_TRAVERSAL",
             ErrorCode::ReplyToMissing => "REPLYTO_MISSING",
             ErrorCode::ReplyToSelf => "REPLYTO_SELF",
+            ErrorCode::ReplyCycle => "REPLY_CYCLE",
+            ErrorCode::InvalidWikilink => "INVALID_WIKILINK",
             ErrorCode::BrokenLink => "BROKEN_LINK",
         }
     }
@@ -184,6 +192,8 @@ mod tests {
         assert_eq!(ErrorCode::ReplyToMissing.wire(), "REPLYTO_MISSING");
         assert_eq!(ErrorCode::ReplyToSelf.wire(), "REPLYTO_SELF");
         assert_eq!(ErrorCode::BrokenLink.wire(), "BROKEN_LINK");
+        assert_eq!(ErrorCode::ReplyCycle.wire(), "REPLY_CYCLE");
+        assert_eq!(ErrorCode::InvalidWikilink.wire(), "INVALID_WIKILINK");
     }
 
     #[test]
